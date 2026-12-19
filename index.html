@@ -1,0 +1,2303 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <meta name="theme-color" content="#03060d" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; worker-src blob:; base-uri 'none'; form-action 'none'"
+    />
+    <title>07 · 星光圣诞树</title>
+    <!--
+    07 · 星光圣诞树 / 自动循环 · 单文件源码
+    使用 UTF-8 保存为 .html 即可离线运行。打开后画面自动循环，无播放控件。
+    0–5.2 秒    弧线入场、聚拢与蓄能
+    5.2–10.1 秒 爆发、逐层成树，点亮树顶星
+    10.1–19 秒  缓缓旋转，数字与灯带独立闪烁，末尾淡回星空
+    若浏览器限制声音自动播放，轻触画面即可开启同期配乐。M 键静音，F 键全屏。
+  -->
+    <style>
+      * { box-sizing: border-box }
+      html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #03060d }
+      body {
+        display: grid;
+        place-items: center;
+        background: radial-gradient(ellipse at 50% 46%, #0b2029, #03060d 70%);
+        user-select: none;
+        -webkit-user-select: none;
+        -webkit-tap-highlight-color: transparent;
+      }
+      canvas {
+        display: block;
+        width: min(100vw, 56.25vh);
+        height: min(177.77777778vw, 100vh);
+        touch-action: manipulation;
+      }
+      @supports (height: 100dvh) {
+        body { height: 100dvh }
+        canvas { width: min(100vw, 56.25dvh); height: min(177.77777778vw, 100dvh) }
+      }
+    </style>
+  </head>
+  <body>
+    <canvas
+      id="scene"
+      width="1080"
+      height="1920"
+      role="img"
+      aria-label="冰青色的 0 和金色的 7 沿弧线飞入，化成光雾，在中心绽开，组合成缓慢旋转、闪闪发亮的圣诞树。"
+    ></canvas>
+    <script>
+      "use strict";
+      // ① 展示参数。颜色采用线性 RGB，分量范围为 0 至 1。
+      const CONFIG = Object.freeze({
+        muted: false,
+        volume: 0.93,
+        seed: 709107,         // 固定随机种子
+        treeRotation: 0.15,   // 成树后的转速，单位为弧度每秒
+        brightness: 1,        // 粒子亮度
+        ice: [0.028, 0.63, 1],
+        gold: [1, 0.41, 0.067],
+        canvasOnly: false,    // 需要时可强制使用二维渲染
+      });
+      const DURATION = 19;
+      const $ = id => document.getElementById(id);
+    </script>
+    <!-- ② 浮点光效与二维备用渲染。 -->
+    <script>
+      let canvas = $("scene"),
+        count = 0,
+        layerOpacity = 1;
+      // 每条记录依次储存矩形、RGB 光强、图形类型、转角和柔化量。
+      const data = new Float32Array(65536 * 10);
+      function put(x, y, w, h, rot, kind, col, mul = 1, softness = 0) {
+        if (
+          mul < 0.000003 ||
+          w < 0.02 ||
+          h < 0.02 ||
+          x < -w - h ||
+          y < -w - h ||
+          x > 1080 + w + h ||
+          y > 1920 + h + w
+        )
+          return;
+        mul *= CONFIG.brightness * layerOpacity;
+        let i = count * 10;
+        data[i++] = x;
+        data[i++] = y;
+        data[i++] = w;
+        data[i++] = h;
+        data[i++] = col[0] * mul;
+        data[i++] = col[1] * mul;
+        data[i++] = col[2] * mul;
+        data[i++] = kind;
+        data[i++] = rot;
+        data[i] = softness;
+        count++;
+      }
+
+      // 统一绘制 0、7、星芒、灯珠、光雾、光环和拖影。坐标空间固定为 1080 × 1920。
+      function makeGLRenderer(canvas, data) {
+        const shorter = Math.min(window.innerWidth, (window.innerHeight * 9) / 16);
+        const ratio = window.devicePixelRatio || 1;
+        canvas.width = shorter * ratio >= 675 ? 1080 : 810;
+        canvas.height = (canvas.width * 16) / 9;
+        const gl = canvas.getContext("webgl2", {
+          alpha: false,
+          antialias: false,
+          preserveDrawingBuffer: true,
+          depth: false,
+          powerPreference: "high-performance",
+        });
+        if (!gl) return null;
+        const floatRT =
+          gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float");
+        gl.getExtension("OES_texture_float_linear");
+        const W = canvas.width,
+          H = canvas.height;
+        function shader(type, src) {
+          const s = gl.createShader(type);
+          gl.shaderSource(s, "#version 300 es\nprecision highp float;\n" + src);
+          gl.compileShader(s);
+          if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s));
+          return s;
+        }
+        function prog(v, f) {
+          const p = gl.createProgram();
+          gl.attachShader(p, shader(gl.VERTEX_SHADER, v));
+          gl.attachShader(p, shader(gl.FRAGMENT_SHADER, f));
+          gl.linkProgram(p);
+          if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(p));
+          return p;
+        }
+        // 用距离函数直接描出数字笔画，不依赖字体。
+        const particles = prog(
+          `
+      layout(location=0) in vec4 rect;
+      layout(location=1) in vec4 light;
+      layout(location=2) in vec2 params;
+      out vec2 q;
+      flat out vec3 rgb;
+      flat out int kind;
+      flat out float softness;
+      flat out float aa;
+      void main(){
+        q=vec2((gl_VertexID&1)==1?1.:-1.,(gl_VertexID&2)==2?1.:-1.);
+        vec2 r=q*rect.zw*0.5;
+        float c=cos(params.x),s=sin(params.x);
+        vec2 p=rect.xy+mat2(c,s,-s,c)*r;
+        gl_Position=vec4(p*vec2(1./540.,-1./960.)+vec2(-1,1),0,1);
+        rgb=light.rgb;kind=int(light.w+.1);softness=params.y;
+        aa=1./max(.5,rect.w);
+      }`,
+          `
+      in vec2 q;
+      flat in vec3 rgb;
+      flat in int kind;
+      flat in float softness;
+      flat in float aa;
+      out vec4 frag;
+      float seg(vec2 p,vec2 a,vec2 b){
+       vec2 v=p-a,w=b-a;return length(v-w*clamp(dot(v,w)/dot(w,w),0.,1.));
+      }
+      void main(){
+       float v=0.;float r=dot(q,q);
+       if(kind==0){
+         v=exp(-5.4*r)*(1.-smoothstep(.5,1.,r));
+       }else if(kind<3){
+         vec2 p=q;float d;
+         if(kind==1){
+           vec2 a=abs(p*vec2(1.49,1.));
+           d=abs(pow(pow(a.x,2.42)+pow(a.y,2.42),1./2.42)-.624)*.83;
+         }else{
+           d=min(seg(p,vec2(-.48,-.64),vec2(.46,-.64)),seg(p,vec2(.46,-.64),vec2(-.27,.665)));
+         }
+         float w=aa*.95+softness;
+         v=(1.-smoothstep(.112-w,.112+w,d))/(1.+softness*5.)+.066*exp(-d*d*15.);
+       }else if(kind==3){
+         vec2 a=abs(q);
+         float k=min(a.x,a.y);
+         v=exp(-r*80.)+pow(max(0.,1.-sqrt(r)),2.)*exp(-k*(58.+sqrt(r)*155.))*1.3;
+       }else if(kind==4){
+         v=max(0.,exp(-5.5*r)-.0041);
+       }else if(kind==5){
+         v=exp(-5.5*q.y*q.y)*pow(q.x*.5+.5,1.45);
+       }else if(kind==6){
+         float d=abs(sqrt(r)-.923);
+         v=exp(-d*d/(softness*softness));
+       }else if(kind==7){
+         v=exp(-18.*q.y*q.y)*pow(max(0.,1.-abs(q.x)),2.);
+       }else if(kind==8){
+         v=exp(-5.6*q.y*q.y);
+       }else if(kind==9){
+         v=(1.-smoothstep(.39,1.,r))*(.72+.28*smoothstep(.2,.65,r));
+       }else if(kind==10){
+         v=(1.-smoothstep(.035,.07,abs(q.y)))*pow(max(0.,1.-abs(q.x)),.35);
+       }
+       frag=vec4(rgb*v,0.);
+      }`,
+        );
+        const quad = `
+      out vec2 uv;
+      void main(){
+       uv=vec2((gl_VertexID<<1)&2,gl_VertexID&2);
+       gl_Position=vec4(uv*2.-1.,0.,1.);
+      }`;
+        const down = prog(
+          quad,
+          `
+      in vec2 uv;uniform sampler2D src;out vec4 frag;
+      void main(){
+       vec2 a=.85/vec2(textureSize(src,0));
+       vec3 c=texture(src,uv).rgb*4.;
+       c+=texture(src,uv+a).rgb+texture(src,uv-a).rgb+texture(src,uv+vec2(a.x,-a.y)).rgb+texture(src,uv+vec2(-a.x,a.y)).rgb;
+       frag=vec4(c*.125,1.);
+      }`,
+        );
+        const soft = prog(
+          quad,
+          `
+      in vec2 uv;uniform sampler2D src;out vec4 frag;
+      void main(){
+       vec2 d=1./vec2(textureSize(src,0));vec2 x=vec2(d.x,0.),y=vec2(0.,d.y);
+       vec3 c=texture(src,uv).rgb*4.;
+       c+=2.*(texture(src,uv+x*1.32).rgb+texture(src,uv-x*1.32).rgb+texture(src,uv+y*1.32).rgb+texture(src,uv-y*1.32).rgb);
+       c+=texture(src,uv+d*1.32).rgb+texture(src,uv-d*1.32).rgb+texture(src,uv+(x-y)*1.32).rgb+texture(src,uv-(x-y)*1.32).rgb;
+       frag=vec4(c/16.,1.);
+      }`,
+        );
+        // 分形噪声构成星云的气流纹理。
+        const noise = `
+      float hash(vec2 p){
+       vec3 a=fract(vec3(p.xyx)*vec3(.1031,.11369,.13787));a+=dot(a,a.yzx+19.19);return fract((a.x+a.y)*a.z);
+      }
+      float n2(vec2 x){
+       vec2 b=floor(x),f=fract(x);f=f*f*(3.-2.*f);
+       return mix(mix(hash(b),hash(b+vec2(1,0)),f.x),mix(hash(b+vec2(0,1)),hash(b+vec2(1,1)),f.x),f.y);
+      }
+      float fbm(vec2 p){
+       float a=.5,v=0.;for(int i=0;i<6;i++){v+=a*n2(p);p=mat2(1.61,1.27,-1.27,1.61)*p+2.4;a*=.52;}return v;
+      }`;
+        const clouds = prog(
+          quad,
+          `
+      in vec2 uv;out vec4 frag;
+      ` +
+            noise +
+            `
+      void main(){
+       vec2 p=uv*vec2(5.,7.);float f=fbm(p+fbm(p*1.75)*1.5);
+       float g=fbm(p*1.5-f*1.9);
+       frag=vec4(f,g,fbm(p*2.2+g*1.2),1.);
+      }`,
+        );
+        // 七级辉光与冰面反射，最后映射到屏幕可显示的亮度。
+        const grade = prog(
+          quad,
+          `
+      in vec2 uv;out vec4 frag;
+      uniform sampler2D src,b1,b2,b3,b4,b5,b6,b7,fog;
+      uniform float t,flash,tree;
+      ` +
+            noise +
+            `
+      vec3 lights(vec2 u){
+       return texture(b1,u).rgb*.22 + texture(b2,u).rgb*.24 + texture(b3,u).rgb*.26+
+              texture(b4,u).rgb*.30 + texture(b5,u).rgb*.28 + texture(b6,u).rgb*.22+texture(b7,u).rgb*.13;
+      }
+      void main(){
+       vec2 p=uv*vec2(1080.,1920.)-vec2(540.,995.);
+       vec2 s=p/vec2(645.,1140.);
+       vec3 cloud=texture(fog,uv*.87+.056+vec2(-.011*sin(.330694*t),.008*(1.-cos(.330694*t)))).rgb;
+       float mist=cloud.g*cloud.b*2.;
+       float vig=exp(-dot(s,s)*1.24);
+       vec3 bg=vec3(.00054,.00128,.00365);
+       bg+=vec3(.0014,.0065,.0130)*(.25+mist*1.45)*vig;
+       bg+=vec3(.0001,.0032,.0038)*tree*vig*(1.+cloud.r);
+       float polar=atan(p.y,p.x);
+       float wisps=.66+.4*n2(vec2(polar*18.,length(p)*.001-.2*t));
+       vec3 light=texture(src,uv).rgb;
+       vec3 halo=lights(uv);
+       vec3 col=bg+light+halo*(.80+.32*mist);
+       float floorY=-680.;
+       if(p.y<floorY&&tree>0.){
+         float d=(floorY-p.y);
+         vec2 st=vec2(p.x*.006,d*.51);
+         float wave=n2(st+vec2(t*.28,t*1.05));
+         float ripple=n2(st*vec2(3.2,.69)-vec2(.47*t,.62*t));
+         vec2 refl=vec2(uv.x+(ripple-.5)*.059,(315.+d*1.38+(wave-.5)*(12.+d*.29))/1920.);
+         vec3 rev=texture(b2,refl).rgb*.75+texture(b4,refl).rgb*.55+texture(b6,refl).rgb*.28;
+         col+=tree*exp(-d*.0075)*(.21+.4*wave)*rev*smoothstep(0.,14.,d);
+       }
+       col+=vec3(1.,.77,.42)*flash*(.035+exp(-dot(p,p)*.000004)*wisps);
+       vec3 tm=1.-exp(-col*1.12);
+       tm=pow(max(tm,vec3(0)),vec3(.595));
+       float grain=hash(gl_FragCoord.xy+fract(t*11.)*23.);
+       tm+=(grain-.5)*.009;
+       frag=vec4(tm,1.);
+      }`,
+        );
+        const empty = gl.createVertexArray();
+        function target(w, h) {
+          let tex = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          gl.texStorage2D(gl.TEXTURE_2D, 1, floatRT ? gl.RGBA16F : gl.RGBA8, w, h);
+          let f = gl.createFramebuffer();
+          gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+          if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) != gl.FRAMEBUFFER_COMPLETE)
+            throw Error("Framebuffer setup failed");
+          return { f, tex, w, h };
+        }
+        function bind(rt) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, rt ? rt.f : null);
+          gl.viewport(0, 0, rt ? rt.w : W, rt ? rt.h : H);
+        }
+        function samp(p, i, rt, key) {
+          gl.activeTexture(gl.TEXTURE0 + i);
+          gl.bindTexture(gl.TEXTURE_2D, rt.tex);
+          gl.uniform1i(gl.getUniformLocation(p, key), i);
+        }
+        function screen(p, rt, src) {
+          bind(rt);
+          gl.useProgram(p);
+          gl.bindVertexArray(empty);
+          if (src) samp(p, 0, src, "src");
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+        }
+        const original = target(W, H),
+          low = [],
+          blur = [],
+          nebula = target(600, 1024);
+        for (let i = 0; i < 7; i++) {
+          let w = Math.ceil(W / (2 << i)),
+            h = Math.ceil(H / (2 << i));
+          low.push(target(w, h));
+          blur.push(target(w, h));
+        }
+        screen(clouds, nebula);
+
+        const vao = gl.createVertexArray(),
+          buf = gl.createBuffer();
+        gl.bindVertexArray(vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, data.byteLength, gl.DYNAMIC_DRAW);
+        for (let i = 0; i < 3; i++) {
+          gl.enableVertexAttribArray(i);
+          gl.vertexAttribPointer(i, i == 2 ? 2 : 4, gl.FLOAT, false, 40, 16 * i);
+          gl.vertexAttribDivisor(i, 1);
+        }
+
+        return function drawAll(t, flash, tree, count) {
+          bind(original);
+          gl.clearColor(0, 0, 0, 0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.useProgram(particles);
+          gl.enable(gl.BLEND);
+          gl.blendFunc(gl.ONE, gl.ONE);
+          gl.bindVertexArray(vao);
+          gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, 0, 10 * count);
+          gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+          gl.disable(gl.BLEND);
+          gl.bindVertexArray(empty);
+          for (let i = 0; i < 7; i++) {
+            screen(down, low[i], i == 0 ? original : low[i - 1]);
+            screen(soft, blur[i], low[i]);
+          }
+          bind(null);
+          gl.useProgram(grade);
+          samp(grade, 0, original, "src");
+          for (let i = 0; i < 7; i++) samp(grade, i + 1, blur[i], "b" + (i + 1));
+          samp(grade, 8, nebula, "fog");
+          for (let [k, v] of Object.entries({ t, flash, tree })) gl.uniform1f(gl.getUniformLocation(grade, k), v);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+        };
+      }
+      // 无 WebGL 2 时，用 CPU 将光强累加到浮点画布。所有颗粒仍使用原有的三维轨迹。
+      function makeCanvasRenderer(canvas, data) {
+        const W = 432,
+          H = 768,
+          scale = W / 1080;
+        canvas.width = W;
+        canvas.height = H;
+        const ctx = canvas.getContext("2d", { alpha: false });
+        const image = ctx.createImageData(W, H),
+          pixels = image.data;
+        const light = new Float32Array(W * H * 3);
+        const haze = new Float32Array((W * H * 3) / 16);
+        const fog = new Float32Array((W * H * 3) / 256);
+        const row = new Float32Array(W * 3);
+        const background = new Float32Array(W * H);
+        const tone = new Uint8Array(24576);
+        for (let i = 0; i < tone.length; ++i) {
+          tone[i] = Math.round(255 * (1 - Math.exp((-1.12 * i) / 4096)) ** 0.595);
+        }
+        for (let y = 0; y < H; ++y)
+          for (let x = 0; x < W; ++x) {
+            const d = ((x - W / 2) / (W * 0.56)) ** 2 + ((y - H * 0.482) / (H * 0.58)) ** 2;
+            background[y * W + x] = Math.exp(-d * 1.33);
+          }
+        const circle = new Float32Array(48);
+        for (let i = 0; i < 24; ++i) {
+          circle[i * 2] = Math.cos((i * Math.PI) / 12) * 0.214;
+          circle[i * 2 + 1] = Math.sin((i * Math.PI) / 12) * 0.311;
+        }
+        let r = 0,
+          g = 0,
+          b = 0;
+        // 双线性分摊小颗粒的能量，避免慢速移动时闪烁。
+        function dot(x, y, power) {
+          if (x < 0 || x >= W - 1 || y < 0 || y >= H - 1) return;
+          const xx = x | 0,
+            yy = y | 0,
+            u = x - xx,
+            v = y - yy;
+          let j = (yy * W + xx) * 3,
+            a = power * (1 - u),
+            c = power * u;
+          const tl = a * (1 - v),
+            tr = c * (1 - v),
+            bl = a * v,
+            br = c * v;
+          light[j] += r * tl;
+          light[j + 1] += g * tl;
+          light[j + 2] += b * tl;
+          light[j + 3] += r * tr;
+          light[j + 4] += g * tr;
+          light[j + 5] += b * tr;
+          j += W * 3;
+          light[j] += r * bl;
+          light[j + 1] += g * bl;
+          light[j + 2] += b * bl;
+          light[j + 3] += r * br;
+          light[j + 4] += g * br;
+          light[j + 5] += b * br;
+        }
+        function stroke(x, y, dx, dy, n, power, style) {
+          for (let j = 0; j < n; j++) {
+            const u = (j + 0.5) / n;
+            let weight = 1;
+            if (style === 5) weight = u * (0.4 + 0.6 * u);
+            if (style === 7) weight = (1 - Math.abs(2 * u - 1)) ** 2;
+            dot(x + dx * u, y + dy * u, power * weight);
+          }
+        }
+        // 大面积的雾、闪光和灯晕在小画布上计算。
+        function glow(x, y, w, h) {
+          x = x / 4 - 0.375;
+          y = y / 4 - 0.375;
+          w = Math.max(0.8, w / 4);
+          h = Math.max(0.8, h / 4);
+          const l = Math.max(0, Math.floor(x - w * 0.5)),
+            rt = Math.min(W / 4 - 1, Math.ceil(x + w * 0.5));
+          const top = Math.max(0, Math.floor(y - h * 0.5)),
+            end = Math.min(H / 4 - 1, Math.ceil(y + h * 0.5));
+          for (let py = top; py <= end; py++) {
+            const gy = Math.exp(-22 * ((py - y) / h) ** 2);
+            let k = (py * (W / 4) + l) * 3;
+            for (let px = l; px <= rt; px++, k += 3) {
+              const amp = gy * Math.exp(-22 * ((px - x) / w) ** 2);
+              haze[k] += r * amp;
+              haze[k + 1] += g * amp;
+              haze[k + 2] += b * amp;
+            }
+          }
+        }
+        function rasterize(count) {
+          for (let i = 0; i < count * 10; i += 10) {
+            const x = data[i] * scale - 0.5,
+              y = data[i + 1] * scale - 0.5,
+              w = data[i + 2] * scale,
+              h = data[i + 3] * scale;
+            r = data[i + 4];
+            g = data[i + 5];
+            b = data[i + 6];
+            const kind = data[i + 7],
+              theta = data[i + 8],
+              soft = data[i + 9];
+            if (kind === 0) {
+              if (w < 3.5) dot(x, y, 0.143 * w * h);
+              else if (w < 10) {
+                const a = w * 0.105,
+                  p = 0.036 * w * h;
+                dot(x - a, y - a, p);
+                dot(x - a, y + a, p);
+                dot(x + a, y - a, p);
+                dot(x + a, y + a, p);
+              } else glow(x, y, w, h);
+              continue;
+            }
+            if (kind === 4) {
+              glow(x, y, w, h);
+              continue;
+            }
+            if (x < -w - h || y < -w - h || x > W + w + h || y > H + w + h) continue;
+            const c = Math.cos(theta),
+              s = Math.sin(theta);
+            if (kind === 1 || kind === 2) {
+              const a = w * c,
+                d = w * s,
+                p = (w * h) / (1 + soft * 5);
+              if (kind === 1) {
+                for (let j = 0; j < 48; j += 2) {
+                  const u = circle[j],
+                    v = circle[j + 1];
+                  dot(x + u * a - v * d, y + u * d + v * a, p * 0.00735);
+                }
+              } else {
+                const tx = x + 0.23 * a + 0.32 * d,
+                  ty = y + 0.23 * d - 0.32 * a;
+                stroke(tx, ty, -0.47 * a, -0.47 * d, 9, p * 0.006, 0);
+                stroke(tx, ty, -0.365 * a - 0.652 * d, -0.365 * d + 0.652 * a, 14, p * 0.006, 0);
+              }
+            } else if (kind === 3) {
+              const n = Math.min(420, Math.max(3, Math.ceil(w)));
+              stroke(x - (c * w) / 2, y - (s * w) / 2, c * w, s * w, n, (w * w * 0.016) / n, 7);
+              stroke(x + (s * w) / 2, y - (c * w) / 2, -s * w, c * w, n, (w * w * 0.016) / n, 7);
+              if (w > 30) glow(x, y, w * 0.26, h * 0.26);
+              else dot(x, y, w * w * 0.009);
+            } else if (kind === 6) {
+              const steps = Math.ceil(3.15 * w),
+                ax = w * 0.4615,
+                ay = h * 0.4615;
+              const power = (1.96 * soft * w * h) / steps;
+              for (let j = 0; j < steps; j++) {
+                const u = (j * 6.2831853) / steps,
+                  dx = ax * Math.cos(u),
+                  dy = ay * Math.sin(u);
+                dot(x + dx * c - dy * s, y + dx * s + dy * c, power);
+              }
+            } else if (kind === 9) {
+              if (w > 4) glow(x, y, w * 1.7, h * 1.7);
+              dot(x, y, Math.min(3, 0.34 * w * h));
+            } else {
+              const n = Math.max(1, Math.ceil(w));
+              stroke(
+                x - (c * w) / 2,
+                y - (s * w) / 2,
+                c * w,
+                s * w,
+                n,
+                (w * h * (kind === 7 ? 0.2 : 0.375)) / n,
+                kind,
+              );
+            }
+          }
+        }
+        // 两级散射光的缩小与双线性展开，复用缓冲区，避免每帧分配内存。
+        function shrink(src, dst, width, height) {
+          for (let y = 0; y < height; ++y) {
+            let j = y * width * 3,
+              k = (y >> 2) * (width >> 2) * 3;
+            for (let x = 0; x < width; x += 4, j += 12, k += 3) {
+              dst[k] += (src[j] + src[j + 3] + src[j + 6] + src[j + 9]) / 16;
+              dst[k + 1] += (src[j + 1] + src[j + 4] + src[j + 7] + src[j + 10]) / 16;
+              dst[k + 2] += (src[j + 2] + src[j + 5] + src[j + 8] + src[j + 11]) / 16;
+            }
+          }
+        }
+        function expand(src, dst, width, height, gain) {
+          const stride = 3 * (width >> 2);
+          for (let y = 0; y < height; y++) {
+            const sy = Math.max(0, Math.min(height / 4 - 1, y * 0.25 - 0.375));
+            const y0 = Math.floor(sy),
+              f = sy - y0,
+              a = y0 * stride,
+              b0 = Math.min(height / 4 - 1, y0 + 1) * stride;
+            for (let i = 0; i < stride; i++) row[i + 3] = (src[a + i] * (1 - f) + src[b0 + i] * f) * gain;
+            for (let i = 0; i < 3; i++) {
+              row[i] = row[i + 3];
+              row[stride + 3 + i] = row[stride + i];
+            }
+            let k = y * width * 3;
+            for (let x = 0; x < width; x++, k += 3) {
+              const j = ((x + 2) >> 2) * 3,
+                u = ((x + 2) & 3) * 0.25 + 0.125;
+              dst[k] += row[j] * (1 - u) + row[j + 3] * u;
+              dst[k + 1] += row[j + 1] * (1 - u) + row[j + 4] * u;
+              dst[k + 2] += row[j + 2] * (1 - u) + row[j + 5] * u;
+            }
+          }
+        }
+        return function drawAll(t, flash, tree, count) {
+          light.fill(0);
+          haze.fill(0);
+          fog.fill(0);
+          rasterize(count);
+          shrink(light, haze, W, H);
+          shrink(haze, fog, W / 4, H / 4);
+          expand(fog, haze, W / 4, H / 4, 1.14);
+          expand(haze, light, W, H, 0.66);
+          // 冰面由上方的光场实时反射，每条波纹有单独的水平偏移。
+          if (tree > 0) {
+            const base = Math.round(1605 * scale);
+            for (let y = base + 1; y < H; y++) {
+              const d = y - base,
+                shift = Math.round(5 * Math.sin(d * 2.31 + t * 3) + 4 * Math.sin(d * 5.5 - t * 2.7));
+              const y1 = Math.round(base - 1.45 * d + (4 + d * 0.12) * Math.sin(3.67 * d + t * 2));
+              const f = 0.165 * tree * Math.exp(-d * 0.02) * (0.7 + 0.3 * Math.sin(d * 4 - t * 3));
+              let j = (y1 * W + shift + 12) * 3;
+              for (let k = (y * W + 12) * 3; k < ((y + 1) * W - 12) * 3; k++, j++)
+                light[k] += (light[j - 6] + light[j] + light[j + 6]) * f;
+            }
+          }
+          for (let i = 0, j = 0, k = 0; i < W * H; i++, j += 3, k += 4) {
+            const v = background[i],
+              burst = flash * (0.035 + 0.86 * v * v);
+            pixels[k] = tone[Math.min(24575, ((light[j] + 0.0006 + 0.0016 * v + burst) * 4096) | 0)];
+            pixels[k + 1] =
+              tone[
+                Math.min(24575, ((light[j + 1] + 0.0014 + (0.006 + 0.004 * tree) * v + 0.77 * burst) * 4096) | 0)
+              ];
+            pixels[k + 2] =
+              tone[
+                Math.min(24575, ((light[j + 2] + 0.0036 + (0.013 + 0.004 * tree) * v + 0.42 * burst) * 4096) | 0)
+              ];
+            pixels[k + 3] = 255;
+          }
+          ctx.putImageData(image, 0, 0);
+        };
+      }
+
+      function startRenderer() {
+        let painter = null;
+        if (!CONFIG.canvasOnly) {
+          try {
+            painter = makeGLRenderer(canvas, data);
+          } catch (error) {
+            console.warn("正在切换到二维渲染", error);
+          }
+        }
+        if (painter) {
+          canvas.dataset.renderer = "webgl2";
+          return painter;
+        }
+        const fresh = canvas.cloneNode(false);
+        canvas.replaceWith(fresh);
+        canvas = fresh;
+        canvas.dataset.renderer = "canvas2d";
+        return makeCanvasRenderer(canvas, data);
+      }
+      let drawAll = startRenderer();
+    </script>
+    <!-- ③ 数字粒子、枝叶、灯带与星光。 -->
+    <script>
+      "use strict";
+      const { sin, cos, abs, min, max, sqrt, exp, pow, atan2, PI, hypot, floor } = Math,
+        TAU = 2 * PI;
+      const CX = 540,
+        CY = 925,
+        APEX = 374,
+        HEIGHT = 1114,
+        BASE = 1605;
+      // 固定随机种子，让每轮动画的粒子轨迹保持一致。
+      let seed = CONFIG.seed;
+      function rand() {
+        seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+        return seed / 4294967296;
+      }
+      const rnd = (a, b) => a + (b - a) * rand(),
+        pick = (a) => a[floor(a.length * rand())],
+        gauss = () => rand() + rand() + rand() + rand() - 2;
+      const clamp = (x) => min(1, max(0, x)),
+        mix = (a, b, f) => a + (b - a) * f,
+        frac = (x) => x - floor(x),
+        smooth = (x) => ((x = clamp(x)), x * x * (3 - 2 * x));
+      const ss = (a, b, t) => smooth((t - a) / (b - a)),
+        sq = (x) => x * x,
+        bell = (x) => exp(-x * x),
+        sgn = (x) => (x < 0 ? -1 : 1);
+      const ice = CONFIG.ice,
+        sea = [0.002, 0.92, 0.69],
+        gold = CONFIG.gold,
+        sun = [1, 0.68, 0.21],
+        pearl = [1, 0.85, 0.55],
+        white = [0.92, 0.98, 1],
+        aqua = [0.24, 0.96, 1],
+        frost = [0.52, 1, 0.92],
+        mint = [0.042, 1, 0.56],
+        pine = [0.002, 0.338, 0.205],
+        deeper = [0.001, 0.207, 0.25],
+        jade = [0.002, 0.625, 0.38],
+        ruby = [1, 0.023, 0.043],
+        ember = [1, 0.21, 0.032];
+      const cold = [sea, aqua, ice, aqua, frost, sea],
+        warm = [sun, gold, gold, pearl, sun, ember],
+        green = [pine, pine, deeper, jade, jade, sea, mint];
+      const tint = (a, b, f) => [mix(a[0], b[0], f), mix(a[1], b[1], f), mix(a[2], b[2], f)];
+      function point(x, y, h, c, m) {
+        put(x, y, h, h, 0, 0, c, m);
+      }
+      function glow(x, y, w, h, c, m) {
+        put(x, y, w, h, 0, 4, c, m);
+      }
+      function line(x, y, xx, yy, w, c, m, type = 8) {
+        put((x + xx) / 2, (y + yy) / 2, hypot(yy - y, xx - x) + 0.2, w, atan2(yy - y, xx - x), type, c, m);
+      }
+      function spark(x, y, h, c, m, rot = 0) {
+        put(x, y, h, h, rot, 3, c, m);
+        put(x, y, h * 0.67, h * 0.67, rot + 0.785, 3, c, m * 0.32);
+        point(x, y, h * 0.145, c, m * 1.3);
+      }
+      function shine(x, y, r, c, p) {
+        glow(x, y, r * 3.1, r * 3.1, c, p * 0.067);
+        glow(x, y, r * 1.35, r * 1.35, c, p * 0.24);
+        put(x, y, r * 5.6, r * 0.047, 0, 7, c, p * 0.42);
+        spark(x, y, r * 1.6, c, p * 2.7, 0.05);
+      }
+      // 主数字轮廓。0 由超椭圆生成，7 由折线围合。
+      const zero = (u, f = 0) => {
+        const a = u * TAU,
+          x = cos(a),
+          y = sin(a);
+        return [(96 + 25 * f) * sgn(x) * pow(abs(x), 0.83), (143 + 25 * f) * sgn(y) * pow(abs(y), 0.83)];
+      };
+      const seven = [
+        [-111, -167],
+        [116, -167],
+        [116, -123],
+        [-14, 165],
+        [-77, 165],
+        [54, -114],
+        [-111, -114],
+      ];
+      let length7 = 0;
+      const segments = seven.map(([x, y], i) => {
+        let [xx, yy] = seven[(i + 1) % seven.length],
+          da = length7;
+        length7 += hypot(xx - x, yy - y);
+        return { x, y, xx, yy, da, db: length7 };
+      });
+      function sevenOutline(u) {
+        let d = frac(u) * length7;
+        for (let s of segments)
+          if (d <= s.db) {
+            let f = (d - s.da) / (s.db - s.da);
+            return [mix(s.x, s.xx, f), mix(s.y, s.yy, f)];
+          }
+        return seven[0];
+      }
+      function sevenFill() {
+        let x, y;
+        do {
+          x = rnd(-111, 116);
+          y = rnd(-167, 165);
+        } while (!(
+          (y < -114 && x <= min(116, 116 - ((y + 123) * 130) / 288)) ||
+          (x >= 54 - ((y + 114) * 131) / 279 && x <= 116 - ((y + 123) * 130) / 288)
+        ));
+        return [x, y];
+      }
+      // 对称的三次贝塞尔曲线。2.24 秒落位，2.94 秒起向中心加速收拢。
+      function hero(side, t) {
+        const phase = min(1, (t + 0.03) / 2.27),
+          u = 1 - pow(max(0, 1 - phase), 1.36);
+        let x, y;
+        if (u < 0.575) {
+          let v = u / 0.575,
+            r = 1 - v;
+          x = -12 * r * r * r + 3 * 61 * v * r * r + 3 * 115 * v * v * r + 411.8 * v * v * v;
+          y = 1030 * r * r * r + 3 * 737 * v * r * r + 3 * 461 * v * v * r + 484 * v * v * v;
+          if (t < 0) {
+            x = -5 + t * 256;
+            y = 1003 - t * 905;
+          }
+        } else {
+          let v = (u - 0.575) / 0.425;
+          v -= 0.24 * v * (1 - v) * (1 - v);
+          let r = 1 - v;
+          x = 411.8 * r * r * r + 3 * 701 * v * r * r + 3 * 324 * v * v * r + 391 * v * v * v;
+          y = 484 * r * r * r + 3 * 507 * v * r * r + 3 * 686 * v * v * r + 925 * v * v * v;
+        }
+        const still = ss(1.72, 2.24, t),
+          breathe = ss(2.14, 2.92, t),
+          pull = ss(2.94, 4.13, t);
+        let f = pow(pull, 1.45);
+        x += still * (-6 - 12 * breathe + 13 * ss(2.97, 3.55, t));
+        y -= still * (6 + 4 * sin(t * 2.4));
+        let theta = 0.18 * side * sin(PI * u) + 0.16 * side * sin(TAU * u) - 0.25 * side * (1 - still);
+        let dx = (x - CX) * (1 - f),
+          dy = (y - CY) * (1 - f),
+          spin = 2.46 * pow(pull, 1.8);
+        let sc = (0.66 + 0.36 * ss(0.3, 2.28, t) + 0.042 * breathe) * (1 - 0.95 * pow(pull, 1.12));
+        let tilt = theta + 0.77 * spin;
+        let yrot = 0.47 * sin(PI * u * 2 + 0.15) * (1 - still) + 0.2 * pull;
+        let s = sin(tilt) * sc,
+          c = cos(tilt) * sc;
+        return {
+          x: CX + side * (dx * cos(spin) - dy * sin(spin)),
+          y: CY + side * (dy * cos(spin) + dx * sin(spin)),
+          s,
+          c,
+          ys: sin(yrot),
+          yc: cos(yrot),
+          sc,
+          tilt,
+        };
+      }
+
+      // 拖尾粒子会反复查询过去的轨迹。预先取样中心位置，帧内只需插值。
+      const pathX = new Float32Array(8194),
+        pathY = new Float32Array(8194);
+      for (let i = 0; i < pathX.length; i++) {
+        const p = hero(1, i / 1024 - 2.25);
+        pathX[i] = p.x - CX;
+        pathY[i] = p.y - CY;
+      }
+      function wake(side, t) {
+        let u = (t + 2.25) * 1024,
+          i = floor(u),
+          f = u - i;
+        return { x: CX + side * mix(pathX[i], pathX[i + 1], f), y: CY + side * mix(pathY[i], pathY[i + 1], f) };
+      }
+      function transform(g, x, y, z) {
+        let xx = x * g.yc + z * g.ys;
+        return [g.x + xx * g.c - y * g.s, g.y + xx * g.s + y * g.c];
+      }
+      const objects = [],
+        rain = [],
+        rays = [],
+        tail = [],
+        dust = [],
+        decor = [];
+
+      // 保留原先的成树轨迹。树顶亮起后在 1.2 秒内减速至每秒约 8.6 度。
+      function treeAngle(t) {
+        const elapsed = max(0, t - 10.1),
+          a = min(1, elapsed / 1.2);
+        const easedTime = 1.2 * (a * a * a - 0.5 * a * a * a * a) + max(0, elapsed - 1.2);
+        return 0.235 * (t - 11.4) + 0.24 + (CONFIG.treeRotation - 0.235) * easedTime;
+      }
+      let orientation = 0;
+      const yaw = () => orientation;
+      const treeRad = (h) => 15 + 430 * pow(h, 0.93);
+      // 自上而下生成八层枝条。h 等于 0 时为树尖，1 时为最下层。
+      const tiers = [0.126, 0.217, 0.314, 0.423, 0.54, 0.679, 0.828, 1];
+      for (let layer = 0; layer < tiers.length; layer++) {
+        let lev = tiers[layer],
+          n = 11 + layer * 4,
+          range = 0.115 + lev * 0.125;
+        for (let k = 0; k < n; k++) {
+          let a = ((k + 0.23 * rand()) * TAU) / n + layer * 1.83,
+            adj = rnd(0.907, 1.04),
+            lean = rnd(-0.19, 0.19),
+            lvl = lev + rnd(-0.014, 0.014),
+            bend = rnd(0.7, 1.28);
+          let tips = 9 + floor(layer * 0.95);
+          for (let j = 0; j < tips; j++) {
+            let side = j % 2 ? 1 : -1,
+              root = j == 0 ? 0.01 : rnd(0.12, 0.88),
+              l = j == 0 ? 1 : mix(root, 1, rnd(0.29, 0.98)),
+              az = j == 0 ? 0 : side * rnd(0.042, 0.23) * (1.4 - 0.65 * lev);
+            let num = j == 0 ? 20 + layer * 3 : 4 + floor(rand() * 5);
+            for (let i = 0; i < num; i++) {
+              let a1 = (i + rand()) / num,
+                u = mix(root, l, a1);
+              let rr = treeRad(lvl) * adj * (0.11 + 0.89 * u) + gauss() * 3.7;
+              let sy = range * pow(1 - u, 1.48) * bend;
+              let h = max(0.001, lvl - sy - 0.019 * pow(u, 7) - 0.025 * a1 * (j == 0 ? 0 : 1) + gauss() * 0.0045);
+              let angle = a + lean * (1 - u) + az * a1 + gauss() * 0.012;
+              let digit = rand() < 0.153,
+                lamp = rand() < 0.022;
+              let c = lamp ? pick([frost, aqua, mint, pearl]) : pick(green);
+              let intensity = (0.28 + u * 0.72) * rnd(0.25, 1.1) * (lamp ? 2.9 : 1);
+              objects.push({
+                h,
+                rr,
+                angle,
+                digit,
+                c,
+                intensity,
+                size: digit ? rnd(10, 21.5) : lamp ? rnd(5, 10) : rnd(2, 6.7),
+                group: 0,
+                tw: lamp,
+              });
+            }
+          }
+        }
+      }
+      // 让金色数字组成绕树冠 4.67 圈的螺旋灯带。
+      function ribbon(h, s = 0) {
+        let a = TAU * (4.67 * h - 0.08) + 0.32 * sin(7 * h) + s * 0.05;
+        let rr = treeRad(h) * 1.012 + 11 + sin(8 * h * TAU) * 4 + s * 4;
+        let hh = h + 0.015 * sin(a - 0.1) * (0.2 + h) + 0.0065 * s;
+        return { h: hh, rr, angle: a };
+      }
+      for (let i = 0; i < 3750; i++) {
+        let h = 0.015 + pow(rand(), 0.71) * 0.97,
+          digit = rand() < 0.123;
+        let r = ribbon(h, gauss() * (rand() < 0.87 ? 0.57 : 1.85));
+        let lamp = rand() < 0.05;
+        objects.push({
+          ...r,
+          digit,
+          c: pick([gold, sun, sun, pearl, gold]),
+          intensity: rnd(0.25, 1.15) * (lamp ? 3 : 1),
+          size: digit ? rnd(12, 23) : lamp ? rnd(6, 10) : rnd(1.6, 5.1),
+          group: 1,
+          tw: lamp,
+        });
+      }
+      // 树干和灯珠。
+      for (let i = 0; i < 650; i++) {
+        let h = rnd(0.835, 1.098),
+          digit = rand() < 0.1;
+        objects.push({
+          h,
+          rr: rnd(5, 31) * (1 + 0.55 * pow((h - 0.835) / 0.263, 6)),
+          angle: rand() * TAU,
+          digit,
+          c: pick([sun, gold, ember]),
+          intensity: rnd(0.17, 0.7),
+          size: digit ? rnd(10, 19) : rnd(2, 6),
+          group: 2,
+          tw: false,
+        });
+      }
+      for (let i = 0; i < 62; i++) {
+        let h = rnd(0.12, 0.945),
+          a = i * 2.4 + rnd(-0.42, 0.42),
+          rr = treeRad(h) * rnd(0.76, 1.03);
+        decor.push({
+          h,
+          angle: a,
+          rr,
+          c: pick([ruby, ruby, ember, sun, pearl, frost]),
+          size: rnd(7, 15),
+          p: rand() * TAU,
+        });
+      }
+      const N = objects.length;
+      // 反向分配每个目标粒子的来源、爆炸方向和抵达树冠的时间。
+      const directions = Array.from({ length: 324 }, () => [TAU * rand(), rnd(-1, 1), rnd(470, 1170)]);
+      for (let i = 0; i < N; i++) {
+        let o = objects[i],
+          side = rand() < 0.5 ? 1 : -1,
+          pre = rand(),
+          edge = pre < 0.155;
+        let [x, y] =
+          side == 1
+            ? edge
+              ? zero(rand(), rand() < 0.5 ? 1 : -1)
+              : zero(rand(), rnd(-1, 1))
+            : edge
+              ? sevenOutline(rand())
+              : sevenFill();
+        let isHero = pre < 0.49;
+        let haze = rand() < 0.25;
+        let [angle, v, dr] = pick(directions),
+          scat = rand() < 0.44;
+        let b0 = scat ? rnd(0, TAU) : angle + 0.022 * gauss(),
+          b1 = scat ? rnd(-1, 1) : v + 0.036 * gauss();
+        let br = (scat ? rnd(180, 1090) : dr * rnd(0.55, 1.08)) * sqrt(max(0.023, 1 - 0.82 * b1 * b1));
+        let delay = rnd(0, 0.046),
+          crawl = 0.07 * gauss();
+        let arrival = 7.45 + 2.49 * (1 - min(1, o.h)) + 0.13 * gauss() + (o.group === 1 ? 0.09 : 0);
+        let lead = arrival - rnd(1.45, 2.36);
+        Object.assign(o, {
+          side,
+          x,
+          y,
+          z: rnd(-22, 22),
+          edge,
+          isHero,
+          haze,
+          lag: pow(rand(), 1.47),
+          a: rand() * TAU,
+          w: rnd(0.65, 2.4),
+          rnd: rand(),
+          phase: TAU * rand(),
+          startC: pick(side == 1 ? cold : warm),
+          offsetX: gauss(),
+          offsetY: gauss(),
+          speed: rnd(0.38, 1),
+          kind: rand() < 0.5 ? 1 : 2,
+          scatter: rand(),
+          shade: rnd(0.26, 1.05),
+          dot: rnd(1.8, 5.9),
+          reference: i % 6 === 0,
+          burstRad: br,
+          burstTheta: b0,
+          b1,
+          delay,
+          crawl,
+          arrival,
+          lead,
+        });
+      }
+      for (let i = 0; i < 1900; i++) {
+        let v = rand(),
+          big = v < 0.05;
+        dust.push({
+          x: rnd(-100, 1180),
+          y: rnd(0, 2130),
+          a: rand() * TAU,
+          size: big ? rnd(9, 48) : rnd(1.5, 5),
+          vel: rnd(10, 59) * (big ? 1.7 : 1),
+          power: rnd(0.025, 0.5),
+          c: pick([ice, aqua, white, pearl, sun, sky()]),
+          big,
+          tw: rnd(0.9, 4.8),
+          fl: i % 45 === 1,
+        });
+      }
+      function sky() {
+        return [0.15, 0.39, 1];
+      }
+      for (let i = 0; i < 1390; i++) {
+        let a = rand() * TAU;
+        rays.push({
+          a,
+          r: rnd(400, 1580),
+          inner: rand(),
+          l: rand(),
+          w: rnd(0.4, 2.8),
+          speed: rnd(1, 3.1),
+          c: pick([sun, gold, pearl, aqua, ice, mint, frost]),
+          delay: rand() * 0.075,
+        });
+      }
+      for (let i = 0; i < 2600; i++) {
+        let a = rand() * TAU,
+          r = pow(rand(), 0.7) * 574;
+        rain.push({
+          a,
+          r,
+          x: cos(a) * r,
+          y: sin(a) * r * 0.17,
+          phase: rand() * TAU,
+          s: rnd(1.4, 6),
+          c: pick([ice, mint, aqua, sun, gold]),
+          z: rand(),
+        });
+      }
+      for (let i = 0; i < 2300; i++) {
+        let s = rand() < 0.5 ? 1 : -1;
+        tail.push({
+          a: rand() * TAU,
+          j: rnd(0.3, 1.1),
+          x: gauss(),
+          y: gauss(),
+          side: s,
+          c: pick(s == 1 ? cold : warm),
+          p: rand(),
+          h: rnd(12, 33),
+          w: rand(),
+          v: rnd(0.8, 1.9),
+        });
+      }
+      function atmosphere(t) {
+        for (let d of dust) {
+          let x = d.x + sin(d.a + t * d.vel * 0.008) * 22,
+            y = ((d.y + t * d.vel + 2130) % 2130) - 110;
+          let l = d.power * (0.38 + 0.62 * sq(sin(d.a + t * d.tw * 0.54)));
+          if (d.big) {
+            put(x, y, d.size, d.size, 0, 9, d.c, l * 0.032);
+            glow(x, y, d.size * 2, d.size * 2, d.c, l * 0.018);
+          } else {
+            point(x, y, d.size, d.c, l);
+            if (d.fl) spark(x, y, 11 + l * 36, d.c, l * 1.22, d.a);
+          }
+        }
+      }
+      function coreRadius(t) {
+        return 22 + 2.6 * cos((t - 4.11) * 12) + 123 * pow(ss(4.44, 5.245, t), 1.75) + 23 * ss(5.12, 5.21, t);
+      }
+      function energyShape(o, t, r) {
+        let a = o.burstTheta + 0.26 * sin(t * 3.2 + o.b1 * 7) + o.side * (t - 5.2) * (0.55 + o.speed);
+        let radius = r * (0.18 + 0.82 * pow(o.scatter, 0.46)) * sqrt(1 - 0.66 * o.b1 * o.b1);
+        return [CX + radius * cos(a), CY + radius * sin(a)];
+      }
+
+      for (const o of objects) {
+        [o.burstX, o.burstY] = energyShape(o, 5.2, coreRadius(5.2));
+      }
+      function flight(t) {
+        let g0 = hero(1, t),
+          g1 = hero(-1, t),
+          shrink = ss(3.02, 4.15, t),
+          charge = ss(4.42, 5.2, t),
+          radius = coreRadius(t);
+        let hold = ss(2.12, 2.95, t),
+          vacuum = ss(2.98, 4.12, t);
+
+        function clearType(x, y, g, side) {
+          let f = max(0.18, g.sc),
+            dx = (x - g.x) / f,
+            dy = (y - g.y) / f;
+          let d = sq(dx / 117) + sq(dy / 178);
+          return 1 - (side == 1 ? 0.982 : 0.87) * (1 - ss(0.36, 1.37, d)) * (1 - ss(3.53, 3.99, t));
+        }
+        for (let side of [1, -1]) {
+          let g = side > 0 ? g0 : g1,
+            color = side > 0 ? ice : gold;
+          glow(g.x, g.y, 780 * g.sc, 960 * g.sc, color, 0.043 * (1 - shrink));
+          glow(g.x, g.y, 435 * g.sc, 493 * g.sc, color, 0.056 * (1 - shrink));
+          // 编织细丝般的弧形尾迹，亮度从头部向后方雾气逐渐衰减。
+          if (t < 4.12) {
+            const opacity = (1 - ss(2.16, 3.25, t) * 0.8) * (1 - ss(3.4, 4.11, t));
+            for (let b = 0; b < 13; b++) {
+              let last = null;
+              for (let i = 0; i < 124; i++) {
+                let f = i / 123,
+                  h = wake(side, t - f * (1.45 + 0.17 * sin(b * 4.7))),
+                  a = b * 1.875 - f * 6.5 + t * 3.6;
+                let w = (25 + 64 * sq(sin(b * 15.24))) * (1 + f * 0.21) * (1 - shrink);
+                let x = h.x + w * cos(a + 0.4 * sin(7 * f + b)),
+                  y = h.y + w * 0.85 * sin(a * 1.1 + 0.1 * sin(b));
+                if (last)
+                  line(
+                    last[0],
+                    last[1],
+                    x,
+                    y,
+                    b < 3 ? 3.2 : 1.4,
+                    b % 4 == 0 ? pearl : color,
+                    opacity * (b < 3 ? 1.28 : 0.42) * pow(1 - f, 1.35) * clearType(x, y, g, side),
+                  );
+                last = [x, y];
+              }
+            }
+          }
+          // 沿数字轮廓绘制高亮边缘和移动的星芒。
+          if (t < 3.92)
+            for (let b = 0; b < (side == 1 ? 2 : 1); b++) {
+              let last = null;
+              for (let i = 0; i <= 450; i++) {
+                let f = i / 450,
+                  pt = side == 1 ? zero(f, b == 0 ? -1 : 1) : sevenOutline(f);
+                let [x, y] = transform(g, ...pt, 0);
+                let level = 0.61 + 0.35 * cos(f * 18.85 - t * 3.15);
+                if (last) line(...last, x, y, 2.3 * g.sc, side == 1 ? aqua : sun, level * (1 - shrink));
+                if (i % 3 === 0) point(x, y, 3.8 * g.sc, side == 1 ? frost : pearl, level * (1 - shrink) * 1.2);
+                last = [x, y];
+              }
+              for (let i = 0; i < 4; i++) {
+                let f = frac(t * 0.128 + 0.25 * i + 0.12 * b),
+                  pt = side == 1 ? zero(f, b == 0 ? -1 : 1) : sevenOutline(f);
+                let [x, y] = transform(g, ...pt, 0);
+                spark(
+                  x,
+                  y,
+                  g.sc * (39 + 53 * sq(sin(i * 3.73 + t * 2.6))),
+                  side == 1 ? frost : pearl,
+                  (1 - shrink) * 1.55,
+                  0.15,
+                );
+              }
+            }
+        }
+        for (let i = 0; i < N; i++) {
+          const o = objects[i],
+            g = o.side > 0 ? g0 : g1,
+            tw = 0.74 + 0.26 * sin(o.phase + t * (3 + o.w * 3.2));
+          let x = CX,
+            y = CY,
+            size = 0,
+            m = 0,
+            angle = 0,
+            col = o.startC,
+            fuzz = 0;
+          let digit = o.digit && (o.isHero ? o.scatter < 0.44 : true);
+          let absorb = ss(3.36 + 0.42 * o.lag, 4.03 + 0.17 * o.lag, t);
+          if (absorb < 1) {
+            if (o.isHero) {
+              let d = (o.edge ? 2.5 : 3.7) + pow(o.scatter, 6) * 16;
+              let f = t * o.w + o.phase;
+              let xx = o.x + d * sin(f) + o.offsetX * 2,
+                yy = o.y + d * cos(f * 1.25) + o.offsetY * 2;
+              let xy = transform(g, xx, yy, o.z);
+              x = xy[0];
+              y = xy[1];
+              angle = g.tilt * 0.64 + 0.13 * sin(f);
+              size = (digit ? 9 + o.rnd * 8 : o.dot) * (0.24 + 0.76 * g.sc);
+              m = (0.55 + o.shade) * tw * (o.edge ? 1.26 : 0.82);
+            } else {
+              let lag = (0.06 + 1.54 * o.lag) * (0.55 + 0.51 * o.speed),
+                src = wake(o.side, t - lag * (1 - 0.74 * vacuum));
+              let r = (23 + o.lag * 95) * (0.87 + 0.4 * o.speed);
+              let phi = t * 1.93 + o.a * 0.45 + o.lag * 4.1;
+              let fade = ss(2.11, 3.1, t - o.lag * 0.78),
+                fan = 1 - 0.87 * vacuum;
+              let xx = src.x + fan * (r * (o.offsetX + 0.52 * cos(phi)) + 0.42 * o.x),
+                yy = src.y + fan * (r * (o.offsetY + 0.66 * sin(phi)) + 0.42 * o.y);
+              let drift = 1 + 0.57 * fade;
+              x = src.x + (xx - src.x) * drift;
+              y = src.y + (yy - src.y) * drift;
+              angle = 0.42 * sin(o.phase + t * o.w) + 0.2 * sin(o.a);
+              size = digit ? 9 + 14 * o.rnd : o.dot * (o.haze ? 1.4 : 1);
+              m = tw * o.shade * (0.82 - 0.5 * o.lag) * (digit ? 1.05 : 0.63) * (1 - 0.73 * fade);
+              m *= clearType(x, y, g, o.side);
+              if (o.haze && !digit) {
+                glow(x, y, 25 + 41 * o.rnd, 24 + 42 * o.rnd, col, m * 0.031 * (1 - shrink));
+              }
+              if (o.reference && o.lag < 0.84 && !digit) {
+                let prev = wake(o.side, t - lag * (1 - 0.74 * vacuum) - 0.036 * o.shade);
+                line(x + prev.x - src.x, y + prev.y - src.y, x, y, 1.6, col, m * 0.84 * (1 - shrink), 5);
+              }
+            }
+          }
+          if (absorb > 0) {
+            let [xx, yy] = energyShape(o, t, radius);
+            x = mix(x, xx, absorb);
+            y = mix(y, yy, absorb);
+            let coreDigit = o.digit && o.scatter > 0.74;
+            let power = (0.026 + 0.56 * pow(charge, 2.27)) * tw * o.shade;
+            if (absorb > 0.65) digit = coreDigit;
+            size = mix(size, coreDigit ? 4 + 11 * charge : o.dot * (0.45 + 0.45 * charge), absorb);
+            m = mix(m, power * (0.45 + o.scatter * 0.69), absorb);
+            angle = mix(angle, o.a * 0.6 + t, absorb);
+          }
+          if (digit) put(x, y, size, size, angle, o.kind, col, m, fuzz);
+          else point(x, y, size, col, m);
+          if (o.tw && o.rnd > 0.51 && !digit) spark(x, y, 16 + 35 * o.shade, col, m * pow(tw, 8) * 1.55, o.a);
+        }
+        // 飞散的近景数字与随轨迹扩散的雾。
+        for (let i = 0; i < tail.length; i++) {
+          let o = tail[i];
+          let lag = o.p * 1.84 * (1 - 0.57 * shrink),
+            g = wake(o.side, t - lag);
+          let a = o.a + t * o.v + lag * 4,
+            fold = ss(3.12 + 0.48 * o.w, 4.08 + 0.31 * o.w, t);
+          let spread = 65 + lag * 83 + 86 * hold;
+          let x = g.x + (o.x * cos(a * 0.55) + sin(a) * 0.39) * spread;
+          let y = g.y + (o.y * sin(a * 0.55) + cos(a) * 0.39) * spread;
+          let dx = x - CX,
+            dy = y - CY,
+            s = fold * 1.36;
+          x = CX + (dx * cos(s) - dy * sin(s)) * (1 - fold);
+          y = CY + (dx * sin(s) + dy * cos(s)) * (1 - fold);
+          let alpha =
+            (1 - 0.88 * ss(2.33, 3.71, t - o.p * 0.55)) * (1 - fold) * (0.45 + 0.55 * sq(sin(o.a + 3.16 * t)));
+          alpha *= clearType(x, y, o.side > 0 ? g0 : g1, o.side);
+          if (i % 5 === 0) {
+            put(
+              x,
+              y,
+              o.h,
+              o.h,
+              0.47 * sin(a * 0.5),
+              o.a > PI ? 1 : 2,
+              o.c,
+              alpha * (0.14 + 0.6 * o.w),
+              o.j < 0.56 ? 0.095 : 0,
+            );
+          } else if (i % 4 === 0) {
+            put(x, y, 88 + o.h * 6, 49 + o.h * 3, a * 0.75, 4, o.c, alpha * 0.0071 * (1 - shrink));
+          } else {
+            point(x, y, o.h * 0.16, o.c, alpha * o.j);
+            if (i % 27 === 0) spark(x, y, 39, o.c, pow(alpha, 2) * 1.8, a);
+          }
+        }
+        if (t > 3.17) {
+          let v = ss(3.17, 4.05, t),
+            peak = ss(4.88, 5.207, t);
+          shine(CX, CY, 120 + charge * 251, gold, v * (0.69 + 0.51 * charge + peak));
+          glow(CX, CY, radius * 3.8, radius * 3.8, pearl, v * (0.34 + 0.93 * peak));
+          glow(CX, CY, radius * 1.49, radius * 1.49, white, v * (0.8 + 1.38 * peak));
+          for (let k = 0; k < 11; k++) {
+            let f = k / 11,
+              a = t * 1.7 + f * 6.28;
+            let d = radius * (2.45 + sin(t * 4 + f * 7) * 0.33);
+            put(CX, CY, d, d * (0.28 + 0.69 * f), a, 6, k % 2 ? gold : aqua, v * (0.33 + 0.35 * charge), 0.012);
+          }
+          for (let j = 0; j < 460; j++) {
+            let p = rays[j],
+              z = frac(t * p.speed * 0.42 + p.l),
+              r = radius * (1.21 + z * 2.8) + z * 85;
+            let a = p.a + t * 0.78 * p.inner;
+            let x = CX + cos(a) * r,
+              y = CY + sin(a) * r;
+            let m = sin(z * PI) * v * p.inner;
+            if (j % 7 === 0) put(x, y, 9 + 9 * p.l, 9 + 9 * p.l, a, 1 + (j % 2), p.c, m * 0.86);
+            else point(x, y, 2 + 5 * p.inner, p.c, m);
+          }
+        }
+      }
+      function renderAt(t) {
+        count = 0;
+        orientation = treeAngle(t);
+        // 星尘先与下一轮叠化。完整的树在最后 0.7 秒淡出，同时两侧的数字开始飞入。
+        const untilStart = t - DURATION;
+        const skyFade = ss(-1.55, 0, untilStart);
+        layerOpacity = 1 - skyFade;
+        atmosphere(t);
+        if (skyFade > 0) {
+          layerOpacity = skyFade;
+          atmosphere(untilStart);
+        }
+        const strength = sq(1 - ss(-0.7, -0.012, untilStart));
+        layerOpacity = strength;
+        if (t < 5.2) flight(t);
+        else if (strength > 0) assembly(t);
+        if (untilStart > -0.24) {
+          layerOpacity = ss(-0.24, 0, untilStart);
+          flight(untilStart);
+        }
+        layerOpacity = 1;
+        const flash = t < 5.2 ? 0.12 * ss(5.13, 5.2, t) : 3.6 * exp(-10.2 * (t - 5.2));
+        drawAll(t, flash, ss(6.41, 8.09, t) * strength, count);
+      }
+
+      function project(h, r, a, t) {
+        let z = r * sin(a),
+          d = 1 / (1 - z * 0.000155);
+        return [CX + r * cos(a) * d, CY + (APEX + HEIGHT * h - CY) * d + 0.093 * z, z];
+      }
+      // 以聚能结束时的位置为起点，加入爆发初速度和阻尼。
+      function blast(o, t) {
+        let dt = max(0, t - 5.2 - o.delay);
+        const x0 = o.burstX,
+          y0 = o.burstY;
+        let offset = 1 - exp(-dt * (2.04 + o.speed * 1.52));
+        let a = o.burstTheta + o.crawl * dt + 0.067 * dt * dt * o.side;
+        let rad = offset * (o.burstRad + 46 * (1 + o.b1) * dt) + o.offsetX * 11 * dt;
+        let d = 1 / (1 - 0.24 * o.b1 * offset);
+        let x = (x0 - CX) * (1 - offset * 0.74) + cos(a) * rad * d;
+        let y = (y0 - CY) * (1 - offset * 0.74) + sin(a) * rad * d * 1.19 + dt * dt * 33;
+        return [x + CX, y + CY, offset * 510 * o.b1];
+      }
+      function movement(o, t) {
+        let theta = o.angle + yaw(t);
+        if (t >= o.arrival) return project(o.h, o.rr, theta, t);
+        if (t < o.lead) return blast(o, t);
+        const p = clamp((t - o.lead) / (o.arrival - o.lead));
+        let v = 1 - p * p * (3 - 2 * p);
+        let [bx, by, bz] = blast(o, t);
+        // 从爆炸轨迹过渡到螺旋轨迹，每个粒子在各自的枝梢处减速。
+        let w = v * (3.87 + 0.62 * o.speed),
+          rad = o.rr + (163 + 61 * o.offsetX) * v;
+        let a = theta - w;
+        let rise = -0.146 * v + 0.042 * sin(w * 1.11 + o.a) * v;
+        let [x, y, z] = project(o.h + rise, rad, a, t);
+        let flow = ss(0.0, 0.69, p);
+        return [mix(bx, x, flow), mix(by, y, flow), mix(bz, z, flow)];
+      }
+      function explosion(t) {
+        let dt = t - 5.2;
+        if (dt > 2.16) return;
+        let fade = exp(-5.7 * dt);
+        glow(CX, CY, 1430, 1830, ice, 0.34 * exp(-2.9 * dt));
+        glow(CX, CY, 1210, 1170, gold, 0.67 * exp(-4 * dt));
+        shine(CX, CY, 520 + dt * 1300, pearl, fade * 2.2);
+        for (let k = 0; k < 4; k++) {
+          let u = dt - k * 0.027,
+            r = 191 + 1560 * (1 - exp(-max(0, u) * 2.38));
+          if (u >= 0)
+            put(CX, CY, r * 2.17, r * 2.17, 0, 6, k % 2 == 0 ? gold : ice, 0.77 * exp(-4 * u), 0.003 + k * 0.004);
+        }
+        for (let i = 0; i < rays.length; i++) {
+          let o = rays[i],
+            u = max(0, dt - o.delay),
+            ease = 1 - exp(-u * o.speed * 1.7);
+          let f = o.r * ease + 47 * o.inner;
+          let a = o.a + 0.06 * u * o.inner,
+            x = CX + f * cos(a),
+            y = CY + f * sin(a) * 1.12;
+          let m = (0.44 + o.l) * exp(-u * (2.44 + 1.43 * o.inner));
+          let len = (0.77 + 0.21 * o.inner) * (1 - ease) + 0.04;
+          line(CX + (x - CX) * (1 - len), CY + (y - CY) * (1 - len), x, y, o.w * 1.66, o.c, m * 1.12, 5);
+          point(x, y, 3 + o.w * 1.8, o.c, m * 1.95);
+          if (i % 15 === 0) spark(x, y, 87 * o.l, o.c, m * 1.7);
+        }
+      }
+      function skating(t) {
+        let emerge = ss(6.12, 7.48, t);
+        if (emerge <= 0) return;
+        glow(CX, BASE + 7, 1150, 212, ice, 0.065 * emerge);
+        glow(CX, BASE - 3, 560, 134, sea, 0.083 * emerge);
+        glow(CX, BASE, 490, 50, sun, 0.054 * emerge);
+        for (let j = 0; j < 8; j++) {
+          let f = frac(j / 8 + (t - 6.2) * 0.128),
+            r = 100 + f * 497;
+          put(CX, BASE, r * 2.18, r * 0.356, 0, 6, j % 3 ? ice : sun, emerge * 0.084 * sq(sin(PI * f)), 0.007);
+        }
+        for (let i = 0; i < rain.length; i++) {
+          let o = rain[i];
+          let x = 540 + o.r * cos(o.a + 0.067 * t),
+            y = BASE + sin(o.a + 0.067 * t) * o.r * 0.159;
+          let m = (0.048 + 0.53 * pow(0.5 + 0.5 * cos(o.phase + t * (1.4 + o.z * 3)), 3)) * emerge;
+          if (i % 7) point(x, y, o.s, o.c, m);
+          else put(x, y, o.s * 6, o.s * 0.65, 0, 7, o.c, m * 0.74);
+          if (i % 92 === 0) spark(x, y, 27 + o.z * 24, o.c, m * 1.2, 0.02);
+        }
+      }
+      // 细金线在灯带中的数字之间穿梭。
+      function threads(t) {
+        if (t < 6.45) return;
+        for (let j = 0; j < 4; j++) {
+          let last;
+          for (let i = 0; i <= 1470; i++) {
+            let h = 0.012 + (i / 1470) * 0.977,
+              age = t - (7.43 + (1 - h) * 2.49);
+            let v = ss(-0.16, 0.15, age);
+            if (v <= 0) {
+              last = null;
+              continue;
+            }
+            let r = ribbon(h, (j - 1.5) * 0.47 + sin(1.83 * j + h * 46) * 0.38),
+              a = r.angle + yaw(t);
+            let [x, y, z] = project(r.h, r.rr, a, t);
+            let m =
+              (0.12 + 0.88 * ss(-0.16, 0.36, sin(a))) *
+              v *
+              (1 + 1.32 * bell(age / 0.21)) *
+              (0.65 + 0.35 * sq(sin(h * 35 + t * 3)));
+            if (last)
+              line(
+                last[0],
+                last[1],
+                x,
+                y,
+                j == 1 ? 2.25 : 1.13,
+                j == 1 ? pearl : gold,
+                m * (j == 1 ? 1.28 : 0.66),
+              );
+            if (j == 1 && i % 14 === 0) point(x, y, 6.1, pearl, m * 1.65);
+            if (j == 1 && i % 89 === 0) spark(x, y, 50, sun, 2.33 * m, 0.07);
+            last = [x, y];
+          }
+        }
+      }
+      function baubles(t) {
+        for (let o of decor) {
+          let age = t - (7.47 + 2.49 * (1 - o.h)) - 0.14;
+          if (age < -0.17) continue;
+          let a = o.angle + yaw(t);
+          let [x, y, z] = project(o.h, o.rr, a, t);
+          let m =
+            ss(-0.17, 0.16, age) * (0.093 + 0.91 * ss(-0.56, 0.54, sin(a))) * (0.86 + 0.33 * cos(o.p + t * 2.7));
+          let sz = o.size * (1 + 0.27 * bell((age - 0.23) / 0.26));
+          glow(x, y, sz * 5.2, sz * 5.2, o.c, m * 0.235);
+          put(x, y, sz, sz, 0, 9, o.c, m * 1.74);
+          point(x - sz * 0.13, y - sz * 0.12, sz * 0.51, pearl, m * 1.3);
+          spark(x, y, sz * 5.84, o.c, m * 1.26 * pow(0.5 + 0.5 * sin(t * 3.77 + o.p), 4), 0.05);
+        }
+      }
+      function assembly(t) {
+        const linger = ss(10.12, 10.92, t);
+        let dt = t - 5.2;
+        let v = ss(0.036, 0.62, dt),
+          seq = ss(6.2, 7.85, t);
+
+        if (t > 6) {
+          let f = ss(6.3, 9.65, t);
+          glow(CX, 1140, 980, 1220, sea, 0.023 * seq);
+          glow(CX, 780, 716, 1170, ice, 0.024 * f);
+          glow(CX, 660, 638, 1310, sea, 0.019 * f);
+        }
+        skating(t);
+        for (let i = 0; i < N; i++) {
+          let o = objects[i];
+          let age = t - o.arrival,
+            landing = ss(-0.68, 0.06, age),
+            still = ss(-0.26, 0.18, age);
+          let [x, y, z] = movement(o, t);
+          if (y < -80 || y > 2030 || x < -90 || x > 1180) continue;
+          let az = o.angle + yaw(t);
+          let tw = 0.71 + 0.29 * sin(o.phase + t * (2.07 + o.w * 3.25));
+          let coldFront = ss(-0.78, 0.46, sin(az)),
+            lit = o.group == 1 ? 0.11 + 0.97 * ss(-0.22, 0.56, sin(az)) : 0.19 + 0.94 * coldFront;
+          let depth = 1 + z * 0.00054;
+          let burst = o.shade * (0.48 + 0.59 * o.speed) * (0.72 + o.b1 * 0.32) * (0.41 + 0.59 * tw);
+          // 每个数字的呼吸周期和相位各不相同，亮点沿树枝依次闪现。
+          const wave = 0.5 + 0.5 * sin(o.phase + t * (1.86 + 1.84 * o.speed) + o.h * 4.5);
+          const twinkle = 1 + linger * ((wave - 0.5) * 0.88 + 1.15 * pow(tw, 12) * wave - 0.1);
+          let led = (0.62 + 0.44 * tw) * lit * o.intensity * twinkle;
+          let landPulse = 1 + 1.59 * bell((age - 0.02) / 0.156);
+          let starWave = 1 + 0.78 * bell((o.h - (t - 10.16) * 0.86) / 0.07);
+          let m =
+            mix(burst * (1.06 - 0.54 * ss(5.7, 6.61, t) - 0.21 * ss(6.5, 7.6, t)), led, landing) *
+            landPulse *
+            starWave;
+          let c = landing == 1 ? o.c : landing == 0 ? o.startC : tint(o.startC, o.c, landing);
+          let h = mix((o.digit ? 10 + o.rnd * 17 : o.dot) * (0.74 + v * 0.34), o.size, landing) * depth;
+          if (o.digit) {
+            let angle =
+              (0.37 * sin(o.a + t * o.speed) + o.b1 * dt * 0.5) * (1 - landing) +
+              (0.17 * sin(az + o.a) + 0.11 * sin(t * 2.4 + o.a)) * landing;
+            put(x, y, h, h, angle, o.kind, c, m * (0.85 + 0.37 * landing), max(0, -z * 0.00028 - 0.018));
+          } else {
+            point(x, y, h, c, m * (1.1 - 0.21 * still));
+          }
+          if (age < -0.05 && i % 3 === 0 && !o.digit) {
+            let [px, py] = movement(o, max(5.2, t - 0.018 - o.rnd * 0.026));
+            let vel = hypot(x - px, y - py);
+            if (vel > 3)
+              line(px, py, x, y, 1.2 + o.rnd * 1.78, c, m * (0.48 + 0.36 * exp(-1.7 * dt)) * ss(2, 15, vel), 5);
+          }
+          if (o.tw || o.scatter > 0.984) {
+            let l = pow(tw, 8) * m,
+              sz = (28 + 62 * o.rnd) * (0.62 + 0.45 * landing) * (1 + 0.18 * linger * wave);
+            if (l > 0.026) spark(x, y, sz, c, l * 1.1, o.a * 0.72);
+          }
+        }
+        explosion(t);
+        threads(t);
+        baubles(t);
+        weave(t);
+        topStar(t);
+      }
+      // 用十个交错顶点构造五角星，10.1 秒点亮。
+      function topStar(t) {
+        if (t < 9.12) return;
+        const cx = 540,
+          cy = 301,
+          age = t - 10.1,
+          on = ss(9.55, 10.08, t),
+          pulse = bell(age / 0.21);
+        let size = (0.28 + on * 0.72 + 0.12 * pulse) * (1 + 0.018 * cos(age * 3.8)),
+          rot = (1 - on) * 1.3;
+        let pts = [];
+        for (let k = 0; k < 10; k++) {
+          let angle = rot - PI / 2 + (k * PI) / 5,
+            r = (k % 2 ? 42 : 101) * size;
+          pts.push([cx + cos(angle) * r, cy + sin(angle) * r]);
+        }
+        for (let i = 0; i < 536; i++) {
+          let o = tail[i],
+            idx = i % 10,
+            k = (idx + 1) % 10;
+          let x = mix(pts[idx][0], pts[k][0], o.w),
+            y = mix(pts[idx][1], pts[k][1], o.w);
+          let delay = 0.25 * o.p,
+            form = ss(9.25 + delay, 9.93 + delay * 0.65, t);
+          let f = 1 - form,
+            a = o.a + f * 3.61;
+          x += f * cos(a) * (121 + o.p * 265) + o.x * 3;
+          y += f * sin(a) * (124 + o.p * 252) + f * 52 + o.y * 3;
+          let m = ss(9.12, 9.68, t) * o.j * (0.31 + 0.69 * sq(cos(t * 3.27 + o.a)));
+          if (i % 6) point(x, y, o.h * 0.15, sun, m);
+          else put(x, y, 9 + 7 * f, 9 + 7 * f, 0.42 * sin(o.a), 1 + (i % 2), pearl, m);
+        }
+        for (let j = 0; j < 10; j++) {
+          let p = pts[j],
+            q = pts[(j + 1) % 10],
+            k = j % 2;
+          let b = (0.58 + 0.25 * sin(j * 2.51 + age * 2.73)) * (k ? 0.42 : 1.25) * on;
+          for (let i = 0; i < 68; i++) {
+            let u = (i + 0.5) / 68;
+            let x = mix(p[0], q[0], u),
+              y = mix(p[1], q[1], u);
+            line(cx, cy, x, y, 1.08, k ? gold : sun, b * (0.28 + 0.91 * sq(sin(u * 1.64 + k * 1.57))));
+          }
+          line(cx, cy, ...p, k ? 1.6 : 3, k ? gold : pearl, on * (k ? 0.74 : 1.4));
+          line(...p, ...q, 4.5, pearl, on * 1.57);
+          line(mix(cx, p[0], 0.82), mix(cy, p[1], 0.82), mix(cx, q[0], 0.82), mix(cy, q[1], 0.82), 2.23, sun, on);
+          if (!k) spark(...p, 34 + 31 * sq(sin(j * 4 + age * 3)), pearl, on * 1.96, 0.1);
+        }
+        let intensity = (0.81 + 0.18 * cos(age * 3.92)) * on + 2.13 * pulse;
+        glow(cx, cy, 610, 610, gold, intensity * 0.061);
+        shine(cx, cy, 149 + 180 * pulse, sun, intensity * 0.83);
+        glow(cx, cy, 76, 76, pearl, intensity * 0.98);
+        for (let j = 0; j < 10; j++) {
+          let a = j * PI * 0.2 + 0.11 * age - 0.32;
+          put(
+            cx,
+            cy,
+            283 + 245 * pulse + cos(7 * j + age * 3) * 46,
+            3.2 + 2 * pulse,
+            a,
+            7,
+            sun,
+            intensity * 0.168,
+          );
+        }
+        let sweep = ss(10.07, 10.29, t);
+        if (sweep > 0) {
+          for (let j = 0; j < 155; j++) {
+            let o = tail[j],
+              u = max(0, age - 0.241 * o.w),
+              r = 102 + (1 - exp(-2.01 * u)) * (45 + 267 * o.p);
+            let x = cx + r * cos(o.a),
+              y = cy + r * sin(o.a) + u * u * (63 + 43 * o.w);
+            let m = sweep * exp(-u * 1.78) * o.j;
+            point(x, y, 3 + o.p * 4, sun, m);
+            if (j % 12 == 0) spark(x, y, 43, pearl, m * 1.54);
+          }
+        }
+      }
+
+      // 让光点从冰面出发，向上勾勒灯带直至树顶。
+      function pathOnTree(h, t, variation) {
+        let base = ss(1.0, 1.29, h),
+          tip = ss(0.017, -0.066, h),
+          hh = min(1.28, max(0, h));
+        let r = ribbon(hh, variation);
+        let a = r.angle + yaw(t),
+          radius = (r.rr + base * 90 + 5) * (1 - tip);
+        let y = mix(r.h, 1.048, ss(0.99, 1.09, h));
+        let [x, py, z] = project(y, radius, a, t);
+        return [x, mix(py, 301, tip), z, ss(-0.86, 0.53, sin(a))];
+      }
+      function weave(t) {
+        if (t < 6.67 || t > 10.43) return;
+        let h = 1 - (t - 7.42) / 2.5,
+          appear = ss(6.7, 7.25, t) * (1 - ss(10.055, 10.38, t));
+        for (let k = 0; k < 8; k++) {
+          let prev = null;
+          for (let i = 0; i <= 97; i++) {
+            let v = i / 97,
+              hh = h + v * (0.18 + 0.021 * cos(k * 8.27));
+            let [x, y, z, front] = pathOnTree(hh, t, 0);
+            let a = k * 2.69 + v * 8.87 - 3.28 * t;
+            let w = 0.85 + v * (4.2 + k * 3.41);
+            x += w * cos(a);
+            y += w * sin(a);
+            let m = pow(1 - v, 1.36) * (0.24 + 0.9 * front) * appear;
+            if (prev)
+              line(prev[0], prev[1], x, y, k == 0 ? 6.2 : 1.45, k % 2 ? gold : pearl, m * (k == 0 ? 1.49 : 0.67));
+            prev = [x, y];
+          }
+        }
+        for (let i = 0; i < 1300; i++) {
+          let o = tail[i],
+            v = pow(o.w, 1.64),
+            hh = h + v * 0.216;
+          let [x, y, z, front] = pathOnTree(hh, t, 0.06);
+          let u = (6 + v * 51) * o.j;
+          let a = t * o.v + o.a;
+          x += u * (o.x + 0.43 * sin(a));
+          y += u * (o.y + 0.5 * cos(a));
+          let m = (1 - v) * (0.21 + 0.85 * front) * appear * o.j;
+          if (i % 11 == 0) put(x, y, o.h * 0.6, o.h * 0.6, 0.5 * sin(a), 1 + (i % 2), sun, m * 0.66);
+          else point(x, y, o.h * 0.17, i % 2 ? gold : pearl, m);
+        }
+        let [x, y, z, front] = pathOnTree(h, t, 0);
+        shine(x, y, 118 + 19 * cos(t * 6.4), sun, appear * (0.33 + 1.15 * front));
+      }
+    </script>
+    <!-- ④ 用振荡器与滤波噪声合成立体声音乐和音效。 -->
+    <script>
+      // 全部音色由数学振荡器与滤波噪声合成。传入 AudioContext，返回可复用的立体声 AudioBuffer。
+      function buildWinterScore(ctx, duration = 19) {
+        const rate = 32000,
+          length = Math.round(rate * duration),
+          tau = Math.PI * 2;
+        const output = ctx.createBuffer(2, length, rate);
+        const L = output.getChannelData(0),
+          R = output.getChannelData(1);
+        const sendL = new Float32Array(length),
+          sendR = new Float32Array(length);
+        const voice = new Float32Array(4 * rate);
+        const samples = (sec) => Math.round(rate * sec);
+        const pitch = (note) => 440 * 2 ** ((note - 69) / 12);
+        let seed = 730072;
+        function rand(lo, hi) {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          return lo + ((hi - lo) * seed) / 4294967296;
+        }
+        function smooth(x) {
+          if (x >= 1) return 1;
+          if (x <= 0) return 0;
+          return x * x * (3 - 2 * x);
+        }
+        // 采用等功率声像。混响使用独立发送量，让冲击低音留在中央。
+        function mix(sec, count, level, pan, wet) {
+          const offset = samples(sec),
+            end = Math.min(count, length - offset);
+          const angle = ((1 + pan) * tau) / 8;
+          const l = level * Math.cos(angle),
+            r = level * Math.sin(angle);
+          for (let i = Math.max(0, -offset); i < end; i++) {
+            const j = i + offset,
+              a = voice[i] * l,
+              b = voice[i] * r;
+            L[j] += a;
+            R[j] += b;
+            sendL[j] += wet * a;
+            sendR[j] += wet * b;
+          }
+        }
+        // 每次打开页面时按公式建立一个周期的波表。
+        const size = 65536,
+          mask = size - 1,
+          step = size / rate;
+        const sine = new Float32Array(size),
+          strings = new Float32Array(size);
+        const sin = Math.sin;
+        for (let i = 0; i < size; i++) {
+          const x = (tau * i) / size;
+          sine[i] = sin(x);
+          strings[i] =
+            sin(x) +
+            0.37 * sin(2 * x + 0.4) +
+            0.2 * sin(3 * x + 0.2) +
+            0.075 * sin(4 * x) +
+            0.047 * sin(5 * x) +
+            0.043 * sin(6 * x) +
+            0.027 * sin(7 * x);
+        }
+        // 二阶带通噪声，输出归一至单位均方根。音色由中心频率与带宽决定。
+        function bandNoise(n, freq, q) {
+          const y = new Float32Array(n),
+            w = (tau * Math.min(freq, rate * 0.43)) / rate;
+          const alpha = Math.sin(w) / (2 * q),
+            a = alpha / (1 + alpha);
+          const b = (2 * Math.cos(w)) / (1 + alpha),
+            c = (alpha - 1) / (1 + alpha);
+          let x0 = 0,
+            x1 = 0,
+            y0 = 0,
+            y1 = 0,
+            energy = 0;
+          for (let i = 0; i < n; i++) {
+            const x = rand(-1, 1),
+              v = a * (x - x1) + b * y0 + c * y1;
+            x1 = x0;
+            x0 = x;
+            y1 = y0;
+            y0 = v;
+            y[i] = v;
+            energy += v * v;
+          }
+          const normal = Math.sqrt(n / energy);
+          for (let i = 0; i < n; i++) y[i] *= normal;
+          return y;
+        }
+
+        // 弦乐和声。每个音由四支微微失谐、独立颤音的声部叠成。
+        function pad(start, dur, notes, gain, attack, release) {
+          const n = samples(dur),
+            r = 1 / (rate * release);
+          for (let j = 0; j < notes.length; j++) {
+            const f = pitch(notes[j]),
+              level = gain * 0.43 * Math.min(1.15, (240 / f) ** 0.4);
+            for (let k = 0; k < 4; k++) {
+              const phase = rand(0, size),
+                inc = f * step * 2 ** ((4 * k - 6 + rand(-1.3, 1.3)) / 1200);
+              const vibrato = rand(4.8, 5.2) * step,
+                v = rand(0, size),
+                u = rand(0, size);
+              const p = rand(0, size),
+                h = rand(0, size),
+                a = 1 / (rate * attack * rand(0.65, 1.2));
+              const pan = [-0.62, 0.37, -0.31, 0.64][k] * (j % 2 ? -1 : 1) + rand(-0.13, 0.13);
+              for (let i = 0; i < n; i++) {
+                const vibr = 668 * sine[(v + i * vibrato) & mask] + 1356 * sine[(u + 1.304 * i) & mask];
+                const air = 0.79 + 0.15 * sine[(p + 1.01 * i) & mask] + 0.06 * sine[(h + 2.575 * i) & mask];
+                voice[i] = strings[(phase + i * inc + vibr) & mask] * air * smooth(i * a) * smooth((n - i) * r);
+              }
+              mix(start + rand(-0.025, 0.025), n, level, pan, 0.29);
+            }
+          }
+        }
+        function bass(start, dur, note, gain, attack, release) {
+          const n = samples(dur),
+            inc = pitch(note) * step;
+          for (let i = 0; i < n; i++) {
+            const x = i * inc;
+            const y =
+              0.9 * sine[x & mask] +
+              0.4 * sine[(2 * x + 6258) & mask] +
+              0.14 * sine[(3 * x) & mask] +
+              0.045 * sine[(4 * x) & mask];
+            voice[i] = y * smooth(i / (rate * attack)) * smooth((n - i) / (rate * release));
+          }
+          mix(start, n, gain, 0, 0);
+        }
+        pad(-0.2, 2.98, [49, 56, 59, 63, 64], 0.074, 0.69, 0.95);
+        bass(-0.12, 2.9, 37, 0.14, 0.55, 0.86);
+        pad(1.73, 2.56, [45, 52, 56, 59, 61, 64], 0.072, 0.64, 0.78);
+        bass(1.94, 2.14, 33, 0.15, 0.49, 0.53);
+        pad(3.2, 0.98, [47, 54, 59, 64], 0.043, 0.4, 0.38);
+        pad(4.39, 0.87, [47, 54, 59, 63, 66], 0.074, 0.77, 0.11);
+        pad(5.184, 2.11, [40, 47, 54, 56, 59, 64], 0.084, 0.22, 0.87);
+        bass(5.215, 1.97, 28, 0.215, 0.07, 0.81);
+        pad(6.23, 2.11, [45, 52, 56, 59, 61, 64], 0.064, 0.53, 0.82);
+        bass(6.44, 1.72, 33, 0.144, 0.34, 0.65);
+        pad(7.47, 2.07, [42, 49, 52, 56, 57, 61], 0.07, 0.6, 0.77);
+        bass(7.66, 1.74, 30, 0.148, 0.28, 0.59);
+        pad(8.59, 1.99, [47, 54, 57, 61, 64], 0.077, 0.57, 0.68);
+        pad(9.23, 1.23, [54, 59, 63, 66], 0.049, 0.45, 0.49);
+        bass(8.86, 1.59, 35, 0.155, 0.3, 0.58);
+        pad(10.065, 3.05, [40, 47, 52, 56, 59, 66, 71], 0.085, 0.29, 1.85);
+        bass(10.1, 2.67, 28, 0.182, 0.15, 1.56);
+
+        // 钢片琴。不同衰减时间的非整数泛音，加上很短的槌击声。
+        function bell(at, note, gain, pan, dur, glass) {
+          const n = samples(dur),
+            f = pitch(note);
+          voice.fill(0, 0, n);
+          const modes = [
+            [1, 1, 0.24],
+            [1.0022, 0.25, 0.25],
+            [2.003, 0.11, 0.145],
+            [3.007, 0.032, 0.1],
+            [3.984, 0.3 * glass, 0.148],
+            [5.381, 0.29 * glass, 0.067],
+            [6.21, 0.15 * glass, 0.052],
+            [8.953, 0.18 * glass, 0.042],
+            [12.92, 0.08 * glass, 0.017],
+          ];
+          for (const [ratio, amp, decay] of modes) {
+            const tone = ratio * f;
+            if (tone > 14000) continue;
+            const inc = step * tone,
+              phase = (rand(-0.5, 0.5) * size) / tau,
+              fall = Math.exp(-1 / (n * decay));
+            const stop = Math.min(n, Math.floor(n * decay * 7));
+            let a = amp * Math.min(1, (3800 / tone) ** 1.6);
+            for (let i = 0; i < stop; i++, a *= fall) voice[i] += a * sine[(phase + inc * i) & mask];
+          }
+          const tap = bandNoise(samples(0.07), 2530, 0.6);
+          let amp = 0.047;
+          for (let i = 0; i < tap.length; i++, amp *= 0.99688) voice[i] += amp * tap[i];
+          for (let i = 0; i < n; i++) voice[i] *= smooth(i / (0.0038 * rate)) * smooth((n - i) / (0.2 * n));
+          mix(at, n, gain, pan, 0.5);
+        }
+        // 左右两段动机，分别对应 0 和 7 的弧线。
+        for (const [t, n, g, p] of [
+          [0.055, 76, 0.153, -0.49],
+          [0.215, 80, 0.13, -0.24],
+          [0.457, 83, 0.12, 0.03],
+          [0.86, 78, 0.127, 0.39],
+          [1.03, 80, 0.11, 0.22],
+          [1.34, 88, 0.12, -0.08],
+          [1.9, 71, 0.104, -0.36],
+          [2.143, 73, 0.153, -0.14],
+          [2.203, 80, 0.146, 0.26],
+          [2.242, 88, 0.084, 0.41],
+          [2.704, 83, 0.116, 0.07],
+          [3.11, 80, 0.086, -0.21],
+          [4.103, 95, 0.073, 0],
+          [4.126, 83, 0.069, 0.03],
+        ])
+          bell(t, n, g, p, t < 2.3 ? 1.75 : 1.07, 0.45);
+        for (const [t, n, g, p] of [
+          [5.2, 64, 0.24, -0.1],
+          [5.216, 71, 0.19, 0.28],
+          [5.23, 80, 0.16, -0.22],
+          [5.247, 88, 0.119, 0.18],
+          [5.66, 83, 0.105, 0.31],
+          [6.23, 78, 0.11, -0.35],
+        ])
+          bell(t, n, g, p, 1.9, 0.42);
+
+        // 圣诞树由底部升起的三组六音琶音。
+        const steps = [
+          [64, 69, 73, 76, 83, 80],
+          [66, 73, 76, 81, 85, 80],
+          [71, 78, 81, 87, 90, 95],
+        ];
+        steps.forEach((notes, k) =>
+          notes.forEach((n, j) => {
+            const at = 6.6 + (6 * k + j) * (3.5 / 18) + rand(-0.007, 0.007);
+            const vel = [1.15, 0.8, 0.91, 1.14, 0.89, 0.78][j] * (1 + 0.08 * k);
+            const pan = 0.37 * sin(k * 2.1 + j * 0.72 - 1.77);
+            bell(at, n, 0.166 * vel * (660 / pitch(n)) ** 0.32, pan, 1.36, 0.5);
+            if (j === 0 || j === 3) bell(at + 0.016, n + (j === 0 ? 12 : -12), 0.068, -pan, 1.25, 0.32);
+          }),
+        );
+        for (const [dt, n, g, p] of [
+          [0, 40, 0.16, 0],
+          [0.007, 52, 0.146, -0.32],
+          [0.019, 59, 0.143, 0.26],
+          [0.022, 68, 0.149, -0.41],
+          [0.011, 76, 0.18, 0],
+          [0.006, 88, 0.175, 0.14],
+          [0.166, 83, 0.088, 0.45],
+          [0.34, 92, 0.071, 0.23],
+          [0.55, 95, 0.066, -0.21],
+          [0.95, 100, 0.056, -0.31],
+          [1.52, 95, 0.037, 0.32],
+          [1.845, 88, 0.057, -0.15],
+        ])
+          bell(10.1 + dt, n, g, p, 2.8, 0.49);
+
+        // 数字粒子的微小独立铃音，带少量调频与失谐。
+        function glitter(start, dur, notes, count, gain, pan, span, decay = 0) {
+          for (let j = 0; j < count; j++) {
+            const num = notes[Math.floor(rand(0, notes.length))] + (rand(0, 3) > 2 ? 12 : 0);
+            const f = pitch(num) * rand(0.995, 1.005),
+              inc = step * f;
+            const pos = rand(0, 1),
+              n = samples(rand(0.13, 0.52)),
+              fall = Math.exp(-5.2 / n);
+            const level = gain * rand(0.2, 1) ** 1.6 * Math.min(1, (2900 / f) ** 1.25) * Math.exp(-pos * decay);
+            let a = 1;
+            for (let i = 0; i < n; i++, a *= fall) {
+              const x = inc * i,
+                y = sine[(x + 1356 * sine[(x * 1.812) & mask]) & mask] + 0.27 * sine[(1.002 * x) & mask];
+              voice[i] = y * a * smooth(i / (0.002 * rate + 0.011 * n)) * smooth((n - i) / (0.6 * n));
+            }
+            mix(start + dur * pos, n, level, Math.max(-0.93, Math.min(0.93, pan + rand(-span, span))), 0.78);
+          }
+        }
+        glitter(0.15, 1.28, [83, 88, 92, 95, 99], 32, 0.043, -0.39, 0.49);
+        glitter(0.75, 1.33, [83, 88, 92, 95, 99], 34, 0.043, 0.39, 0.48);
+        glitter(1.94, 0.91, [85, 88, 92, 95, 97], 21, 0.041, 0.05, 0.58, 1);
+        glitter(3.2, 0.83, [83, 88, 90, 95], 21, 0.03, 0, 0.58);
+        glitter(4.66, 0.51, [83, 87, 90, 95], 25, 0.038, 0, 0.32);
+        glitter(5.208, 1.67, [83, 88, 90, 92, 95, 100], 162, 0.065, 0, 0.93, 1.75);
+        [
+          [85, 88, 92, 95, 97],
+          [85, 88, 90, 93, 97],
+          [83, 87, 90, 93, 95],
+        ].forEach((notes, k) => {
+          glitter(6.6 + (3.5 * k) / 3, 3.5 / 3, notes, 35, 0.035 + 0.003 * k, 0, 0.78);
+        });
+        glitter(10.1, 2.38, [83, 88, 90, 92, 95, 100], 116, 0.057, 0, 0.93, 1.75);
+
+        // 轨迹风声。四层噪声的中心频率逐层提升，再按飞行位置交叉淡化。
+        const wind = [];
+        for (let j = 0; j < 4; j++) {
+          const layer = new Float32Array(131072),
+            shimmer = new Float32Array(layer.length);
+          for (const [f, a] of [
+            [111, 0.56],
+            [293, 0.49],
+            [810, 0.24],
+            [2020, 0.114],
+            [5100, 0.078],
+            [9380, 0.064],
+          ]) {
+            const band = bandNoise(layer.length, f * 2 ** (j * 0.58 - 0.98), 1.95);
+            const dst = f < 4500 ? layer : shimmer;
+            for (let i = 0; i < layer.length; i++) dst[i] += a * band[i];
+          }
+          wind.push({ layer, shimmer });
+        }
+        function sweep(start, dur, gain, left, right, rise, curve, sub, glow = 1) {
+          const n = samples(dur),
+            off = samples(start);
+          voice.fill(0, 0, n);
+          for (let j = 0; j < 4; j++) {
+            const { layer, shimmer } = wind[j],
+              pos = Math.floor(rand(0, layer.length));
+            for (let i = 0; i < n; i++) {
+              const z = ((rise ? i / n : 1 - i / n) * 3 - j) / 0.95;
+              const k = (i + pos) & 131071;
+              voice[i] += (layer[k] * sub + shimmer[k] * glow) * Math.exp(-z * z);
+            }
+          }
+          const end = Math.min(n, length - off);
+          for (let i = Math.max(0, -off); i < end; i++) {
+            const x = i / n,
+              j = i + off,
+              e = smooth(x / curve) * smooth((1 - x) / (1 - curve));
+            const angle = (1 + left + (right - left) * smooth(x)) * 8192;
+            const y = gain * voice[i] * e * Math.sqrt(e);
+            const l = y * sine[(16384 - angle) & mask],
+              r = y * sine[angle & mask];
+            L[j] += l;
+            R[j] += r;
+            sendL[j] += 0.24 * l;
+            sendR[j] += 0.24 * r;
+          }
+        }
+        sweep(-0.23, 1.73, 0.157, -1, 0.47, true, 0.485, 0.83);
+        sweep(0.42, 1.62, 0.152, 1, -0.44, true, 0.51, 0.93);
+        sweep(1.17, 1.36, 0.087, -0.56, 0.12, false, 0.39, 0.68);
+        sweep(1.39, 1.29, 0.082, 0.66, -0.11, false, 0.46, 0.68);
+        sweep(2.92, 1.207, 0.18, -0.72, 0, true, 0.927, 1.3);
+        sweep(3.173, 0.954, 0.179, 0.84, 0, true, 0.89, 1.24);
+        sweep(4.426, 0.774, 0.229, -0.38, 0.04, true, 0.936, 1.64, 1.6);
+        sweep(4.479, 0.721, 0.238, 0.47, -0.03, true, 0.924, 1.5, 1.6);
+        sweep(6.18, 2.09, 0.106, -0.83, 0.68, true, 0.47, 0.71);
+        sweep(7.38, 1.89, 0.098, 0.71, -0.58, true, 0.51, 0.63);
+        sweep(8.55, 1.79, 0.141, -0.56, 0.32, true, 0.67, 0.74, 1.2);
+        sweep(9.29, 1.24, 0.126, 0.57, 0, true, 0.61, 0.74, 1.3);
+        sweep(10.06, 1.95, 0.069, 0, -0.51, false, 0.101, 0.85, 0.85);
+        sweep(10.06, 1.95, 0.069, 0, 0.51, false, 0.101, 0.85, 0.85);
+
+        // 内聚和蓄力，音高随时间加速升高。
+        function rise(start, dur, f0, f1, gain) {
+          const n = samples(dur);
+          let x = 0;
+          for (let i = 0; i < n; i++) {
+            x += step * f0 * (f1 / f0) ** ((i / n) ** 1.6);
+            const y = sine[x & mask] + 0.4 * sine[(2 * x) & mask] + 0.14 * sine[(3 * x) & mask];
+            voice[i] = y * smooth(i / (n * 0.87)) * smooth((n - i) / (0.032 * rate));
+          }
+          mix(start, n, gain, 0, 0.12);
+        }
+        rise(3.13, 0.992, 61.735, 246.94, 0.107);
+        rise(3.23, 0.892, 123.47, 493.88, 0.041);
+        rise(4.46, 0.74, 42, 123.47, 0.176);
+        rise(4.54, 0.66, 123.47, 493.88, 0.078);
+        rise(4.61, 0.59, 369.99, 1479.98, 0.032);
+
+        function impact(when, gain, wide) {
+          const n = samples(1.82);
+          for (let i = 0; i < n; i++) {
+            const t = i / rate;
+            const x =
+              tau *
+              (41.203 * t + 123 * 0.042 * (1 - Math.exp(-t / 0.042)) + 17 * 0.177 * (1 - Math.exp(-t / 0.177)));
+            const y = sin(x) + 0.42 * sin(2 * x + 0.2) + 0.211 * sin(3 * x + 0.3) + 0.083 * sin(4 * x);
+            voice[i] = y * Math.exp(-3.54 * t) * smooth(t / 0.002) * smooth((1.82 - t) / 0.47);
+          }
+          mix(when, n, gain, 0, 0.057);
+          for (const pan of [-0.66, 0.66]) {
+            voice.fill(0, 0, n);
+            for (const [f, amp, dec] of [
+              [111, 0.42, 0.327],
+              [308, 0.36, 0.234],
+              [1060, 0.21, 0.117],
+              [3150, 0.096, 0.154],
+              [8690, 0.069, 0.24],
+            ]) {
+              const noise = bandNoise(n, f, 1.43),
+                fall = Math.exp(-1 / (rate * dec));
+              let a = amp;
+              for (let i = 0; i < n; i++, a *= fall) voice[i] += a * noise[i];
+            }
+            for (let i = 0; i < n; i++)
+              voice[i] *= smooth(i / (rate * 0.00072)) * smooth((n - i) / (rate * 0.46));
+            mix(when, n, gain, pan, 0.54);
+            if (wide)
+              for (let k = 0; k < 3; k++) {
+                const m = samples(1.56),
+                  y = bandNoise(m, 95 + 83 * k, 1.02),
+                  fall = Math.exp(-0.85 / (rate * (0.39 - 0.043 * k)));
+                let a = 1;
+                for (let i = 0; i < m; i++, a *= fall)
+                  voice[i] = a * y[i] * smooth(i / (rate * 0.023)) * smooth((m - i) / (rate * 0.32));
+                mix(when + rand(0.034, 0.278), m, gain * 0.156, pan, 0.29);
+              }
+          }
+        }
+        impact(5.2, 0.57, true);
+        impact(10.1, 0.19, false);
+
+        // 树梢点亮后，让弦乐与钟声慢慢交替。末尾的上行乐句接回开头的升 C 小调。
+        if (duration > 13) {
+          pad(11.8, 3.32, [45, 52, 56, 59, 61], 0.044, 0.93, 1.28);
+          bass(12.05, 2.81, 33, 0.084, 0.68, 0.99);
+          pad(13.97, 3.37, [44, 52, 56, 59, 66], 0.038, 1.18, 1.24);
+          bass(14.28, 2.88, 32, 0.074, 0.76, 1.18);
+          pad(16.21, 2.76, [47, 54, 59, 61, 64], 0.04, 1.03, 0.74);
+          bass(16.47, 2.39, 35, 0.086, 0.68, 0.58);
+          pad(17.69, 1.39, [54, 59, 63, 68], 0.034, 0.86, 0.32);
+          for (const [at, n, amp, p] of [
+            [12.43, 69, 0.08, -0.22],
+            [12.5, 80, 0.074, 0.31],
+            [13.06, 83, 0.052, 0.48],
+            [13.58, 85, 0.045, 0.19],
+            [14.55, 76, 0.084, -0.25],
+            [14.63, 88, 0.038, -0.46],
+            [15.22, 83, 0.061, -0.13],
+            [15.78, 80, 0.045, 0.2],
+            [16.76, 71, 0.072, 0.18],
+            [16.8, 78, 0.064, -0.27],
+            [17.35, 80, 0.047, -0.35],
+            [17.95, 83, 0.053, -0.05],
+            [18.42, 87, 0.039, 0.25],
+            [18.7, 92, 0.028, 0.42],
+          ])
+            bell(at, n, amp, p, 2.4, 0.32);
+          glitter(12.47, 1.59, [85, 88, 92, 95], 13, 0.024, 0.14, 0.7, 0.46);
+          glitter(14.61, 1.83, [83, 88, 90, 92], 14, 0.022, -0.16, 0.64, 0.51);
+          glitter(16.81, 1.91, [83, 87, 90, 95], 19, 0.021, 0.06, 0.71);
+          sweep(17.81, 1.28, 0.044, 0.36, -0.68, true, 0.79, 0.63, 0.82);
+        }
+
+        // 去除次声。混响由一组早期反射和八条互相扩散、逐渐变暗的延迟线构成。
+        function highpass(y, hz) {
+          const w = (tau * hz) / rate,
+            alpha = sin(w) / Math.SQRT2,
+            c = Math.cos(w);
+          const b = (1 + c) / (2 * (1 + alpha)),
+            a = (2 * c) / (1 + alpha),
+            d = (alpha - 1) / (1 + alpha);
+          let x0 = 0,
+            x1 = 0,
+            y0 = 0,
+            y1 = 0;
+          for (let i = 0; i < length; i++) {
+            const x = y[i],
+              v = b * (x - 2 * x0 + x1) + a * y0 + d * y1;
+            x1 = x0;
+            x0 = x;
+            y1 = y0;
+            y0 = v;
+            y[i] = v;
+          }
+        }
+        highpass(sendL, 116);
+        highpass(sendR, 116);
+        const delays = [1151, 1301, 1531, 1741, 1879, 2081, 2293, 2467];
+        const lines = delays.map((n) => new Float32Array(n));
+        const cursor = new Int32Array(8),
+          tap = new Float32Array(8);
+        const feedback = delays.map((n) => Math.exp((-6.91 * n) / (rate * 3.14)));
+        for (let i = 0; i < length; i++) {
+          let acc = 0;
+          for (let k = 0; k < 8; k++) {
+            tap[k] += 0.77 * (lines[k][cursor[k]] - tap[k]);
+            acc += tap[k];
+          }
+          for (let k = 0; k < 8; k++) {
+            const x = (k & 1 ? sendR[i] : sendL[i]) * (k & 2 ? -1 : 1);
+            lines[k][cursor[k]] = x + feedback[k] * (tap[k] - 0.25 * acc);
+            if (++cursor[k] === delays[k]) cursor[k] = 0;
+          }
+          const t = tap;
+          L[i] += 0.164 * (t[0] - t[2] + t[4] + t[6]);
+          R[i] += 0.164 * (t[1] - t[3] + t[5] + t[7]);
+          if (i >= 1649) {
+            L[i] += 0.207 * sendL[i - 618] - 0.168 * sendR[i - 1109] + 0.119 * sendL[i - 1649];
+            R[i] += 0.207 * sendR[i - 715] - 0.168 * sendL[i - 1003] + 0.119 * sendR[i - 1587];
+          }
+        }
+        highpass(L, 29);
+        highpass(R, 29);
+        // 联动双声道的响度包络，保留粒子收拢瞬间的留白与尾声的自然衰减。
+        const energy = new Float64Array(length + 1);
+        const fadeOut = duration > 13 ? 0.21 : 1.072;
+        for (let i = 0; i < length; i++) {
+          const t = i / rate;
+          const fade =
+            smooth(t / 0.046) *
+            smooth((length - 1 - i) / (rate * fadeOut)) *
+            (1 - 0.58 * smooth((t - 4.119) / 0.083) * smooth((4.77 - t) / 0.42));
+          L[i] *= fade;
+          R[i] *= fade;
+          energy[i + 1] = energy[i] + 0.5 * (L[i] * L[i] + R[i] * R[i]);
+        }
+        const window = samples(0.072);
+        let gain = 1;
+        for (let i = 0; i < length; i++) {
+          const e = (energy[Math.min(length, i + window)] - energy[Math.max(0, i - window)]) / (2 * window);
+          const target = Math.min(1, (0.0144 / (e + 1e-12)) ** 0.24);
+          gain += (target - gain) * 0.00125;
+          L[i] = 0.827 * Math.tanh(L[i] * gain * 1.475);
+          R[i] = 0.827 * Math.tanh(R[i] * gain * 1.475);
+        }
+        return output;
+      }
+    </script>
+    <!-- ⑤ 无控件自动循环，画面不依赖声音授权。 -->
+    <script>
+      // 页面启动后直接绘制。动画不等待音频解锁，也不会因为点击而暂停。
+      const star07 = (() => {
+        const AudioEngine = window.AudioContext || window.webkitAudioContext;
+        let context = null,
+          master = null,
+          score = null,
+          source = null,
+          muted = CONFIG.muted;
+        let start = 0,
+          soundStart = 0,
+          time = 0,
+          cycles = 0;
+        const seconds = () => performance.now() * 0.001;
+        const elapsed = () =>
+          source && context.state === "running" ? context.currentTime - soundStart : seconds() - start;
+
+        function paint() {
+          const total = Math.max(0, elapsed());
+          cycles = Math.floor(total / DURATION);
+          time = total - cycles * DURATION;
+          renderAt(time);
+          requestAnimationFrame(paint);
+        }
+        canvas.addEventListener("webglcontextlost", (e) => {
+          e.preventDefault();
+          const replacement = canvas.cloneNode(false);
+          canvas.replaceWith(replacement);
+          canvas = replacement;
+          canvas.dataset.renderer = "canvas2d";
+          drawAll = makeCanvasRenderer(canvas, data);
+        });
+        // 浏览器允许音频输出后，从当前的画面位置接入音乐，循环时不重复合成。
+        function join() {
+          if (!context || context.state !== "running" || !score || source) return;
+          const node = context.createBufferSource();
+          node.buffer = score;
+          node.loop = true;
+          node.loopStart = 0;
+          node.loopEnd = DURATION;
+          node.connect(master);
+          const t = context.currentTime,
+            offset = seconds() - start;
+          soundStart = t - offset;
+          master.gain.cancelScheduledValues(t);
+          master.gain.setValueAtTime(0, t);
+          master.gain.linearRampToValueAtTime(muted ? 0 : CONFIG.volume, t + 0.12);
+          node.start(t, offset % DURATION);
+          source = node;
+        }
+        function checkSound() {
+          if (context.state === "running") {
+            join();
+          } else if (source) {
+            start = seconds() - (context.currentTime - soundStart);
+            source.stop();
+            source.disconnect();
+            source = null;
+          }
+        }
+        function unlock() {
+          if (!context || context.state === "running" || context.state === "closed") return;
+          context
+            .resume()
+            .then(join)
+            .catch(() => {});
+        }
+        function mute() {
+          muted = !muted;
+          if (master) master.gain.setTargetAtTime(muted ? 0 : CONFIG.volume, context.currentTime, 0.02);
+        }
+        // 把合成移到独立线程，避免前半秒绘图因声音计算而停顿。
+        function generate() {
+          let worker, path;
+          function synthesize(e) {
+            const ctx = {
+              createBuffer(channels, n, rate) {
+                const data = Array.from({ length: channels }, () => new Float32Array(n));
+                return { data, rate, getChannelData: (i) => data[i] };
+              },
+            };
+            const { data, rate } = buildWinterScore(ctx, e.data);
+            self.postMessage(
+              { data, rate },
+              data.map((c) => c.buffer),
+            );
+          }
+          function cleanup() {
+            if (worker) worker.terminate();
+            if (path) URL.revokeObjectURL(path);
+          }
+          function fallback() {
+            cleanup();
+            score = buildWinterScore(context, DURATION);
+            join();
+          }
+          try {
+            const js = buildWinterScore.toString() + "\nself.onmessage=" + synthesize.toString() + ";";
+            path = URL.createObjectURL(new Blob([js], { type: "text/javascript" }));
+            worker = new Worker(path);
+            worker.onmessage = (e) => {
+              const { data, rate } = e.data;
+              score = context.createBuffer(data.length, data[0].length, rate);
+              data.forEach((channel, index) => score.getChannelData(index).set(channel));
+              cleanup();
+              join();
+            };
+            worker.onerror = fallback;
+            worker.postMessage(DURATION);
+          } catch (e) {
+            fallback();
+          }
+        }
+        function prepare() {
+          if (!AudioEngine) return;
+          try {
+            context = new AudioEngine({ latencyHint: "interactive" });
+            master = context.createGain();
+            master.gain.value = 0;
+            master.connect(context.destination);
+            context.onstatechange = checkSound;
+            document.addEventListener("pointerdown", unlock, { passive: true });
+            document.addEventListener("touchend", unlock, { passive: true });
+            document.addEventListener("keydown", unlock);
+            generate();
+          } catch (e) {
+            console.warn("声音暂不可用，画面继续循环。", e);
+          }
+        }
+        document.addEventListener("keydown", (e) => {
+          if (e.repeat || e.altKey || e.metaKey || e.ctrlKey) return;
+          if (e.code === "KeyM") mute();
+          if (e.code === "KeyF" && document.fullscreenEnabled) {
+            const task = document.fullscreenElement
+              ? document.exitFullscreen()
+              : document.documentElement.requestFullscreen();
+            if (task) task.catch(() => {});
+          }
+        });
+        start = seconds();
+        paint();
+        prepare();
+        return Object.freeze({
+          get time() {
+            return time;
+          },
+          get cycles() {
+            return cycles;
+          },
+          get renderer() {
+            return canvas.dataset.renderer;
+          },
+          get audioReady() {
+            return !!score;
+          },
+          get audible() {
+            return !!source && context.state === "running" && !muted;
+          },
+          duration: DURATION,
+          looping: true,
+        });
+      })();
+      window.star07 = star07;
+    </script>
+  </body>
+</html>
